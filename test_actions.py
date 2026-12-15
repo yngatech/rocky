@@ -72,10 +72,10 @@ class AnsweringTests(unittest.IsolatedAsyncioTestCase):
                                guild=self.discord.guild, user=SimpleNamespace(id=user), permissions=perms,
                                app_permissions=perms, response=AsyncMock(), edit_original_response=AsyncMock())
 
-    async def nudge(self, *answers, user=500):
+    async def nudge(self, *answers, user=500, **options):
         interaction = self.nudge_interaction(user)
         with claude(*answers) as api:
-            await j.bot.tree.get_command("nudge").callback(interaction)
+            await j.bot.tree.get_command("nudge").callback(interaction, **options)
         interaction.response.defer.assert_awaited_once_with(ephemeral=True)
         return interaction.edit_original_response.await_args.kwargs, api
 
@@ -138,6 +138,30 @@ class AnsweringTests(unittest.IsolatedAsyncioTestCase):
         messages = self.sent[0]["messages"]
         self.assertIn("still asleep", j.text_of(messages[-1]["content"]))
         self.assertEqual(sum("Box is best bed." in j.text_of(m["content"]) for m in messages), 1)
+
+    async def test_nudge_prompt_guides_only_this_draft_even_after_a_tool_call(self):
+        await self.message("tea?", answer("Tea good."))
+        prompt = "keep it short"
+        draft, api = await self.nudge(answer(calls=[("bar", {})]), answer("No tea."), prompt=prompt)
+        first, follow_up = [call.kwargs["messages"] for call in api.await_args_list]
+        self.assertIn(prompt, j.text_of(first[-1]["content"]))
+        self.assertEqual(follow_up[:len(first)], first)
+        self.assertEqual(json.dumps(follow_up).count(prompt), 1)
+        await draft["view"].send.callback(self.nudge_interaction())
+        self.assertEqual(self.discord.channels["bot-spam"].messages()[-1].content, draft["content"])
+        self.assertNotIn(prompt, json.dumps(self.traces()))  # includes Context
+        rh.flush()
+        rh.logs.clear()
+        for hint in ("   ", "ask about the price"):
+            next_draft, api = await self.nudge(answer("How much?"), prompt=hint)
+            messages = api.await_args.kwargs["messages"]
+            self.assertNotIn(prompt, json.dumps(messages))
+            if hint.strip():
+                self.assertEqual(json.dumps(messages).count(hint), 1)
+            else:
+                self.assertEqual(messages[-1], rh.your_turn())
+            await next_draft["view"].cancel.callback(self.nudge_interaction())
+        self.assertNotIn("ask about the price", json.dumps(self.traces()))
 
     async def test_cancel_and_failed_send_discard_the_whole_draft(self):
         await self.message("I like pie", answer("Good.", [("remember", {"about": "pip", "fact": "likes pie"})]))

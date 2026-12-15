@@ -1649,7 +1649,7 @@ class NudgeView(discord.ui.View):
         self.before = copy.deepcopy(rh.memory(chat.space)) if chat.space else {}
         self.memory = copy.deepcopy(self.before)
 
-    async def draft(self, last):
+    async def draft(self, last, prompt):
         chat = copy.deepcopy(self.chat)
         chat.keep = False
         name = self.original.guild.me.display_name
@@ -1660,7 +1660,7 @@ class NudgeView(discord.ui.View):
         token = trace.set(self.record)
         start = time.monotonic()
         try:
-            turn = self.turn = await rh.take_turn(chat, last, name, draft_memory=self.memory)
+            turn = self.turn = await rh.take_turn(chat, last, name, draft_memory=self.memory, draft_prompt=prompt)
             if not turn.text:
                 return "Rocky didn't come up with a message."
             self.content = "\n".join([turn.text, *action_lines(turn.shown)])
@@ -1762,7 +1762,8 @@ class NudgeView(discord.ui.View):
 
 @bot.tree.command(name="nudge", description="Privately preview what Rocky would say in this channel")
 @discord.app_commands.guild_only()
-async def nudge_command(interaction: discord.Interaction):
+@discord.app_commands.describe(prompt="Optional guidance for this draft, e.g. keep it short")
+async def nudge_command(interaction: discord.Interaction, prompt: str = ""):
     await interaction.response.defer(ephemeral=True)
     if not await is_admin(interaction.user):
         await interaction.edit_original_response(content="Only bot admins can nudge Rocky.")
@@ -1785,7 +1786,7 @@ async def nudge_command(interaction: discord.Interaction):
                 reason = "No chat to read here yet."
             else:
                 view = NudgeView(interaction, chat)
-                reason = await view.draft(last)
+                reason = await view.draft(last, prompt.strip())
     except Exception:
         log.exception("Drafting Rocky's message failed")
         reason = "Couldn't draft a message."

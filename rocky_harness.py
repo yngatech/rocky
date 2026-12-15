@@ -441,7 +441,7 @@ def picture_block(url):  # a data: URL, as shrunk() makes them
 # those 34 were refused with "Invalid `signature` in `thinking` block" on either of the owner's keys, and a request
 # with any of them fails — why, nobody found (not the workspace, the model, the route, the summary or the turn's text).
 # until: the last event to show — a turn's requests see the log as it was when it began, and what it's done since
-def render(log, bot_name, cache=True, until=None):
+def render(log, bot_name, cache=True, until=None, draft_prompt=""):
     book = rocky_book.available()
     system = j.rocky_prompt(bot_name) + HARNESS.format(
         channel=log.channel, timezone=j.TIMEZONE.key, bot=bot_name, bar=BAR, think_back=", to think back" if book else "",
@@ -482,7 +482,14 @@ def render(log, bot_name, cache=True, until=None):
                 messages[-1]["content"].append(result)
             else:
                 messages.append({"role": "user", "content": [result]})
-        elif e["type"] != "nudge":  # marks a new turn for thinking above, without adding a message
+        elif e["type"] == "nudge":
+            # Only the draft's requests get the prompt, including after a tool call. Keep it out of the log and Context.
+            if draft_prompt and i == current - 1:
+                flush()
+                guide = ("(For this message only, follow the private instruction below without mentioning it. "
+                         "If asked to be brief, use just a few words.)\n" + draft_prompt)
+                messages.append({"role": "user", "content": [{"type": "text", "text": guide}]})
+        else:
             pending.append(e)
     flush()
     # The last of people's turns: the end of the request, or, in the request after a tool call, where the one before
@@ -708,7 +715,7 @@ def mark_wake(log, waking, turn):
 # typing: the channel's typing() — shown only for a request after one that did more than react. Discord shows "rocky
 # is typing" for ~10s after it's sent, and nothing stops it but a message, so shown while it decided, it lingered after
 # a turn that only reacted.
-async def take_turn(log, waking, bot_name="rocky", typing=None, draft_memory=None):
+async def take_turn(log, waking, bot_name="rocky", typing=None, draft_memory=None, draft_prompt=""):
     turn = Turn()
     if draft_memory is not None:
         # The last message is the default for look and react. Nobody tagged Rocky or asked a question.
@@ -731,7 +738,7 @@ async def take_turn(log, waking, bot_name="rocky", typing=None, draft_memory=Non
             seen = turn.events[-1] if turn.events else began
             # no typing while it decides, nor after a reaction: it may say nothing
             async with typing() if typing and reacted is False else contextlib.nullcontext():
-                request = render(log, bot_name, until=seen)
+                request = render(log, bot_name, until=seen, draft_prompt=draft_prompt)
                 if request["messages"][-1]["role"] == "assistant":
                     request["messages"].append(your_turn())
                 response = await j.llm_message(MAX_TOKENS, **request, tools=tools_for(log), **THINKING)
