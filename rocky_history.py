@@ -1,6 +1,7 @@
 """Channel-local history. The local text locates matches. Discord supplies the excerpts."""
 
 import rocky_book
+import rocky_episodes
 
 MAX_MESSAGES = 4096
 
@@ -31,6 +32,7 @@ def archive(log, cut):
             log.archive[key] = f'{author}: {text}'
     if len(log.archive) > MAX_MESSAGES:
         log.archive = dict(list(log.archive.items())[-MAX_MESSAGES:])
+    rocky_episodes.queue(log, cut, ids)
 
 
 def matches(archive, what):

@@ -321,6 +321,95 @@ class OutgoingMentionTests(_BotCase):
 
 
 class HistoryTests(_BotCase):
+    async def rollover(self):
+        with claude(answer("You won the cup.")):
+            first = self.discord.say("bot-spam", "pip", "I scored twice.")
+            await j.on_message(first)
+        with claude(answer("Good.")):
+            for name in ("pip", "fern", "fern", "fern"):
+                await j.on_message(self.discord.say("bot-spam", name, "Ready?"))
+        with patch.object(rh, "LOG_TOKENS", 100), claude(answer("Yes.")):
+            await j.on_message(self.discord.say("bot-spam", "fern", "Hungry?"))
+        rh.flush()
+        rh.logs.clear()
+        rh.warm_loaded = False
+        return first
+
+    async def test_background_episodes_survive_restart_only_for_verified_speaker(self):
+        first = await self.rollover()
+        draft = answer('{"items":[{"sources":[1],"text":"won a cup"},{"sources":[2],"text":"ready"}]}')
+        checked = answer('{"items":[{"index":1,"text":"The speaker won a golden cup."},'
+                         '{"index":2,"text":"The speaker asked to play."}]}')
+        with claude(draft, checked) as api:
+            await j.build_episodes()
+            self.assertEqual([c.kwargs["model"] for c in api.call_args_list], ["claude-haiku-5-5", j.LLM_MODEL])
+        self.assertEqual(len(rh.logs[self.channel.id].episodes), 2)
+        log = rh.logs[self.channel.id]
+        self.assertIn(str(first.author.id), log.verified)
+        self.assertNotIn("golden cup", json.dumps(rh.warm_request(log)))
+        with claude(answer("No.")) as api:
+            await j.on_message(self.discord.say("bot-spam", "fern", "A game?"))
+            self.assertNotIn("golden cup", json.dumps(api.call_args.kwargs))
+        mixed = copy.deepcopy(log)
+        one = mixed.message("pip", "Who won?", rh.clock(), uid=first.author.id, to_bot=True)
+        mixed.message("fern", "Me?", rh.clock(), uid=12345, to_bot=True)
+        with claude(answer("No.")) as api:
+            await rh.take_turn(mixed, one)
+            self.assertNotIn("golden cup", json.dumps(api.call_args.kwargs))
+        renamed = self.discord.say("bot-spam", "pip", "A game?")
+        renamed.author.display_name = "Sprout"
+        with claude(answer(calls=[("bar", {})]), answer("Ready.")) as api:
+            await j.on_message(renamed)
+            for call in api.call_args_list:
+                block = next(m["content"] for m in call.kwargs["messages"]
+                             if "golden cup" in json.dumps(m["content"]))
+                self.assertIn("cache_control", block[0])
+                self.assertNotIn("cache_control", block[1])
+        self.assertNotIn("golden cup", json.dumps(log.events, default=str))
+        for path in j.LOG_DIR.glob("*.jsonl"):
+            self.assertNotIn("golden cup", path.read_text())
+        rh.flush()
+        rh.logs.clear()
+        rh.warm_loaded = False
+        first.content = "I didn't score."  # both sources changed offline, removing one must not skip the other
+        self.channel.messages()[2].content = "New question."
+        with claude(answer('{"items":[]}')):
+            await j.build_episodes()  # another speaker in the queue
+            await j.build_episodes()
+        self.assertFalse(rh.logs[self.channel.id].episodes)
+
+    async def test_offline_changes_excluded_before_drafting_and_invalid_output_ignored(self):
+        first = await self.rollover()
+        first.content = "different"
+        with claude(answer("bad json")) as api:
+            await j.build_episodes()
+        self.assertNotIn("scored twice", api.call_args.kwargs["messages"][0]["content"])
+        log = rh.logs[self.channel.id]
+        self.assertNotIn(str(first.author.id), log.pending)
+        self.assertFalse(log.episodes)
+        self.assertTrue(log.pending)
+
+    async def test_deleted_or_forgotten_sources_never_return_as_episodes(self):
+        await self.rollover()
+        draft = answer('{"items":[{"sources":[1],"text":"won a cup"}]}')
+        checked = answer('{"items":[{"index":1,"text":"The speaker won a golden cup."}]}')
+        with claude(draft, checked):
+            await j.build_episodes()
+        log = rh.logs[self.channel.id]
+        with claude(answer(calls=[("forget", {"number": -1})]), answer("OK.")) as api:
+            await j.on_message(self.discord.say("bot-spam", "pip", "Forget the cup."))
+            self.assertIn("golden cup", json.dumps(api.call_args_list[0].kwargs))
+            self.assertNotIn("golden cup", json.dumps(api.call_args.kwargs))
+        self.assertFalse(log.episodes)
+        async def deleted_during_review(request):
+            key = next(iter(log.pending.values()))[0][0]
+            await j.on_raw_message_delete(SimpleNamespace(channel_id=self.channel.id, message_id=int(key)))
+            return checked
+        with claude(draft, deleted_during_review) as api:
+            await j.build_episodes()
+            self.assertEqual(api.await_count, 2)
+        self.assertFalse(log.episodes)
+
     async def test_recall_after_rollover_checks_discord_and_keeps_excerpts_out_of_context(self):
         async def ask(words):
             m = self.discord.say("bot-spam", "pip", words)
@@ -372,6 +461,7 @@ class HistoryTests(_BotCase):
             for _ in range(4):
                 await j.on_message(self.discord.say(thread, "pip", "Secret recipe", ping=False))
         self.assertFalse(rh.logs[thread.id].archive)
+        self.assertFalse(rh.logs[thread.id].pending)
         self.assertIn(str(first.id), rh.logs[self.channel.id].archive)
         self.channel.fetch_message.side_effect = discord.NotFound(Mock(status=404), "Gone")
         with claude(answer(calls=[("recall", {"what": "bakery"})]), answer("I forget.")) as api:

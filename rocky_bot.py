@@ -28,6 +28,7 @@ from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
 import rocky_harness as rh
+import rocky_episodes
 
 load_dotenv()
 
@@ -128,13 +129,13 @@ def usage_cost(usage):
     return prompt, cost
 
 
-def record_api_request(purpose, status, response=None, cost=None):
+def record_api_request(purpose, status, response=None, cost=None, model=None):
     """Keep request purposes and what they cost, without storing another copy of the prompt.
 
     status: the HTTP status, or "error" for none; response: the Message, for why it stopped and its id."""
     if (t := trace.get()) is not None:
         t.setdefault("api_calls", []).append({
-            "model": LLM_MODEL, "purpose": purpose, "status": status, "cost": cost,
+            "model": model or LLM_MODEL, "purpose": purpose, "status": status, "cost": cost,
             "stop_reason": response and response.stop_reason, "id": response and response.id})
 
 
@@ -660,6 +661,8 @@ async def on_ready():
     global waking
     log.info(f"Rocky online as {bot.user}")
     waking = True
+    for chat in rh.logs.values():
+        chat.verified = set()
     # Idle while it catches up on what it missed (~20s, slow to answer meanwhile), then online with its status — a
     # reconnect starts over without it, so the latest is put back
     try:
@@ -678,6 +681,8 @@ async def on_ready():
         update_status.start()
     if not keep_warm.is_running():
         keep_warm.start()
+    if not build_episodes.is_running():
+        build_episodes.start()
 
 # A new custom status for the bot, shown in every server and on its profile. The starts take turns, and every status has
 # recent chat in view, so it can say what people said, anywhere the bot is: without it, it wrote the same few things again
@@ -776,6 +781,95 @@ async def keep_warm():
         handling.discard(task)
         t["seconds"] = round(time.monotonic() - start, 1)
         write_trace(t)
+
+async def episode_request(system, data, small):
+    model = "claude-haiku-5-5" if small else LLM_MODEL
+    try:
+        response = await client.messages.create(
+            model=model, system=system, max_tokens=1200 if small else 2400,
+            messages=[{"role": "user", "content": json.dumps(data, ensure_ascii=False)}],
+            **({"thinking": {"type": "disabled"}} if small else rh.THINKING))
+    except anthropic.APIError as e:
+        record_api_request("episodes", getattr(e, "status_code", "error"), model=model)
+        if isinstance(e, anthropic.APIStatusError):
+            if out_of_credit(e):
+                await set_credit(False)
+            elif e.status_code in (400, 413, 422):
+                raise ValueError("episode request refused") from e
+        raise
+    usage = response.usage
+    if small:
+        rate = .50 if usage.input_tokens > 100_000 else .10
+        cost = (usage.input_tokens + 5 * usage.output_tokens) * rate / 1e6
+    else:
+        _, cost = usage_cost(usage)
+    record_api_request("episodes", 200, response, cost, model=model)
+    t = trace.get()
+    t["cost"] += cost
+    t["requests"] += 1
+    if response.stop_reason != "end_turn":
+        raise ValueError("incomplete review")
+    text = text_in(response).strip()
+    items = json.loads(text.removeprefix("```json").removesuffix("```"))["items"]
+    if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+        raise ValueError("invalid episodes")
+    return items
+
+
+async def review_episodes(chat, uid, t):
+    if uid in chat.pending and await rh.check_exchanges(chat, uid):
+        pairs = chat.pending[uid]
+        try:
+            t["episodes_built"] = await rocky_episodes.build(chat, uid, episode_request) or 0
+        except (ValueError, KeyError, TypeError):
+            if chat.pending.get(uid) is pairs:
+                del chat.pending[uid]  # don't pay again for a malformed answer
+            raise
+    if any(x["uid"] == uid for x in chat.episodes):
+        await rh.verify_episodes(chat, uid)
+        if uid in chat.verified:
+            t["episodes_verified"] = sum(x["uid"] == uid for x in chat.episodes)
+
+
+# One participant per tick. No generation lock across the background requests.
+@tasks.loop(minutes=1)
+async def build_episodes():
+    if has_credit is False or stopping.is_set() or gen_lock.locked():
+        return
+    rh.load_warm()
+    now = rh.clock()
+    for chat in rh.logs.values():
+        if not chat.keep or not chat.space or (chat.retry_after and chat.retry_after > now):
+            continue
+        uid = next(iter(chat.pending), None) or next(
+            (x["uid"] for x in chat.episodes if x["uid"] not in chat.verified), None)
+        if uid:
+            break
+    else:
+        return
+    handling.add(task := asyncio.create_task(run_review(chat, uid, now)))
+    try:
+        await task
+    finally:
+        handling.discard(task)
+
+
+async def run_review(chat, uid, now):
+    t = {"at": now.isoformat(timespec="seconds"), "channel_id": chat.channel_id, "episodes_built": 0,
+         "cost": 0.0, "requests": 0}
+    token = trace.set(t)
+    try:
+        await review_episodes(chat, uid, t)
+    except Exception as e:
+        t["error"] = type(e).__name__  # no chat or generated text in traces
+        log.warning("Background memory check failed: %s", t["error"])
+        if not isinstance(e, (ValueError, KeyError, TypeError)):
+            chat.retry_after = now + timedelta(hours=1)
+    finally:
+        trace.reset(token)
+        rh.changed(chat)
+        write_trace(t)
+
 
 # A status is gone when the next comes, so each is also posted in STATUS_CHANNEL, to keep and react to. The bot's own
 # messages never enter the history, so a posted status isn't in the next one's recent chat. Its id is logged, so
