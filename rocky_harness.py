@@ -48,8 +48,7 @@ FOLLOW_UPS = 4              # requests after one with nothing to say yet, for wh
                             # gone bar, react, bar, and at 2 ended its turn before speaking
 CACHE = {"type": "ephemeral", "ttl": "1h"}
 CACHE_HOURS = 1             # CACHE's lifetime — after this long without a request, the next is read in full anyway
-KEEP_WARM_HOURS = 25        # a channel Rocky took a turn in within this long has its cache kept warm (0 for none):
-                            # over a day, as people come back at about the same time (2 cold turns came 24h35m on)
+KEEP_WARM_HOURS = 25        # cover a next-day return to a regular channel (0 disables warming)
 FACT_CHARS = 100            # a remembered fact's longest
 PICTURES = 4                # most pictures a look shows, from one message
 PICTURE_SIDE = 1024         # a picture's longest side, shrunk to it — ~1400 tokens at most, square; text in a
@@ -753,21 +752,27 @@ def tidy(log):
     changed(log)
 
 
-# Keeping the cache warm. Every channel with a turn in the last KEEP_WARM_HOURS, ten minutes before an hour has passed
-# since its last request: time for rocky_bot's loop to warm one a minute, the soonest to lapse first, so ten due at
-# once all make it and none go together. One that has lapsed already (the bot was down, out of credit) is left: warming
-# it would write the whole log, as its next turn will if there is one.
+# Refresh near expiry, leaving three minutes for a busy bot. If several channels are due together, start
+# earlier: the loop only has one slot per minute. Skip the final minute to avoid paying for a write in flight.
 def warming(now):
     if not KEEP_WARM_HOURS:
         return None
     load_warm()
     due = []
     for log in logs.values():
-        turned = next((e["at"] for e in reversed(log.events) if e["type"] == "rocky" and not e.get("elsewhere")), None)
-        if (log.keep and log.bot_name and log.asked and turned and now - turned < timedelta(hours=KEEP_WARM_HOURS)
-                and timedelta(minutes=50) <= now - log.asked < timedelta(hours=CACHE_HOURS)):
+        if not (log.keep and log.bot_name and log.asked) or now - log.asked >= timedelta(minutes=59):
+            continue
+        turns = (e["at"] for e in reversed(log.events) if e["type"] == "rocky" and not e.get("elsewhere"))
+        last = next(turns, None)
+        if not last or now - last >= timedelta(hours=KEEP_WARM_HOURS):
+            continue
+        if now - last < timedelta(hours=3) or any(timedelta(hours=4) <= last - t <= timedelta(days=4) for t in turns):
             due.append(log)
-    return min(due, key=lambda log: log.asked, default=None)
+    due.sort(key=lambda log: log.asked)
+    for i, log in enumerate(due):
+        if now - log.asked >= timedelta(minutes=56 - i):
+            return due[0]
+    return None
 
 # After a restart, the logs that may need warming before anyone talks there: those asked within the hour
 warm_loaded = False
