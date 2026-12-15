@@ -28,7 +28,6 @@ from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
 import rocky_harness as rh
-import rocky_viewer
 
 load_dotenv()
 
@@ -37,13 +36,12 @@ if not os.environ.get("ANTHROPIC_API_KEY"):
     sys.exit("ANTHROPIC_API_KEY is missing: add the bot's Claude API key to .env (see README.md)")
 STATUS_CHANNEL = int(os.environ.get("STATUS_CHANNEL_ID") or 0)  # where each new status is also posted — unset for nowhere
 TIMEZONE = ZoneInfo(os.environ.get("TIMEZONE") or "UTC")  # the clock an LLM's transcript shows times on (IANA name)
-VIEWER_PORT = int(os.environ.get("ROCKY_VIEWER_PORT") or 0)  # the page of Rocky's logs, on 127.0.0.1 — unset for none
 
 HISTORY_SCAN = 400              # recent messages read to catch up a channel's log after a restart
 FILL_SCAN = 3000                # the most messages read back to fill a channel's new Rocky log (rocky_harness.FILL)
 CATCH_UP_WINDOW = 30            # minutes — on startup, answer each channel's latest message to the bot from this long ago that it missed
 EDIT_WAKES = 5                  # minutes — an edit that makes a message this recent one to the bot wakes it (on_raw_message_edit)
-STATUS_EVERY = 180              # minutes between new statuses — 0 to leave the status alone; /settings changes it
+STATUS_EVERY = max(0, int(os.environ["STATUS_EVERY"])) if os.environ.get("STATUS_EVERY") else 1440  # minutes between new statuses — 0 for none
 STATUS_CHAT = 8                 # recent messages from the latest active channel, in view for every status — 0 for none
 STATUS_RECENT = 7               # its statuses from earlier days, in view so it doesn't say the same again
 
@@ -312,7 +310,7 @@ async def llm_status(bot_name, opener, chat=""):
 # DMs: only from the Discord user IDs in dm_users.txt (gitignored, one per line, "#" comments) — every reply costs
 # credit, and nobody else sees what's said in private. Restart the bot to pick up changes.
 DM_USERS_PATH = Path(__file__).parent / "dm_users.txt"
-# Admins, who can change /settings and use /nudge: the user IDs in admins.txt (gitignored, the same format), and
+# Admins, who can use /nudge: the user IDs in admins.txt (gitignored, the same format), and
 # the bot's owner in Discord's developer portal. Restart the bot to pick up changes.
 ADMINS_PATH = Path(__file__).parent / "admins.txt"
 
@@ -342,41 +340,6 @@ async def is_admin(user):
         log.warning(f"Checking the bot's owner failed: {e}")
         return False
 
-# Settings admins can change with /settings, over the defaults above, kept in SETTINGS_PATH (gitignored) so a restart keeps
-# them: how often there's a new status, and Rocky's context window — how much of its log of a channel it keeps.
-SETTINGS_PATH = Path(__file__).parent / "settings.json"
-SETTING_RANGES = {"STATUS_EVERY": (15, 7 * 24 * 60), "LOG_TOKENS": (10_000, rh.MAX_LOG_TOKENS)}
-saved_settings: dict[str, int] = {}  # only those /settings has changed
-
-def setting(key):
-    return rh.LOG_TOKENS if key == "LOG_TOKENS" else globals()[key]
-
-def setting_allowed(key, value):
-    low, high = SETTING_RANGES[key]
-    return type(value) is int and (low <= value <= high or key == "STATUS_EVERY" and value == 0)
-
-def apply_setting(key, value):
-    if key == "LOG_TOKENS":
-        rh.LOG_TOKENS = value
-    else:
-        globals()[key] = value
-
-def load_settings():
-    for key, value in (read_json(SETTINGS_PATH) or {}).items():
-        if key in SETTING_RANGES and setting_allowed(key, value):
-            saved_settings[key] = value
-            apply_setting(key, value)
-            log.info(f"Setting {key} = {value}")
-        else:
-            log.warning(f"{SETTINGS_PATH.name}: ignoring {key} = {value!r}")
-
-def save_setting(key, value):
-    apply_setting(key, value)
-    saved_settings[key] = value
-    write_json(SETTINGS_PATH, saved_settings)
-
-load_settings()
-
 # Discord
 intents = discord.Intents.default()
 intents.message_content = True
@@ -394,12 +357,6 @@ async def setup_hook():
         log.info(f"Synced {len(synced)} app command(s)")
     except discord.HTTPException as e:
         log.warning(f"Registering app commands failed: {e}")
-    if VIEWER_PORT:
-        try:
-            await rocky_viewer.start(VIEWER_PORT)
-            log.info(f"Rocky's logs on http://127.0.0.1:{VIEWER_PORT}")
-        except OSError as e:  # the port's taken — the bot runs without it
-            log.warning(f"Serving Rocky's logs failed: {e}")
 bot.setup_hook = setup_hook
 
 # Stopping: the first Ctrl-C (or SIGINT/SIGTERM) takes no new messages and lets the ones being answered finish —
@@ -730,7 +687,7 @@ async def on_ready():
 # see what it already said.
 # One is only made once someone has said something in a server since the last (or since the bot started), so a quiet
 # night doesn't cost anything or fill STATUS_CHANNEL with statuses talking to nobody — once one is due, the next
-# message brings it. The loop checks every minute, so a new STATUS_EVERY from /settings counts straight away.
+# message brings it.
 STATUS_PATH = Path(__file__).parent / "status.json"
 status_turn = 0      # which start the next status gets
 status_at = None     # when the kept one was made
@@ -797,8 +754,7 @@ async def update_status():
 # Rocky's prompt cache, kept warm (rocky_harness.warming): a minute a channel, so warm-ups never go together, and none
 # starts while a turn or a status holds gen_lock, or out of credit. Its request doesn't hold gen_lock, so a slow one
 # never keeps a reply waiting, and it's in `handling`, so stopping waits for it to be counted. Logged like a turn, as a
-# warm-up ("warm", no "llm"): the Rocky page and the actions only show turns. Its cost goes on the channel's next
-# turn's Stats too.
+# warm-up ("warm", no "llm"): the actions only show turns. Its cost goes on the channel's next turn's Stats too.
 @tasks.loop(minutes=1)
 async def keep_warm():
     if has_credit is False or stopping.is_set() or gen_lock.locked():
@@ -1264,69 +1220,6 @@ async def diagnostics_action(interaction: discord.Interaction, target: discord.M
     await interaction.response.defer(ephemeral=True, thinking=True)
     await explain_stats(interaction.channel_id, target, answer_privately(interaction),
                         diagnostics=True)
-
-
-# /settings: the settings, answered privately — with a menu under each that an admin can change it from. A change is
-# kept and counts straight away, and the answer is redrawn with it. The menus stop working after SETTINGS_TIMEOUT
-# or a restart, and /settings again brings new ones. It's in Discord's layout components rather than an embed, so
-# each menu can have its name above it instead of in every option.
-SETTINGS_TIMEOUT = 15 * 60  # seconds
-STATUS_CHOICES = [0, 60, 120, 180, 360, 720, 1440]  # minutes
-CONTEXT_CHOICES = [25_000, 50_000, 90_000]  # tokens
-
-def describe_status(minutes):
-    if not minutes:
-        return "Off"
-    if minutes % 60:
-        return f"Every {minutes} minutes"
-    return "Every hour" if minutes == 60 else f"Every {minutes // 60} hours"
-
-def describe_tokens(tokens):
-    return f"{tokens // 1000}K tokens" if tokens % 1000 == 0 else f"{tokens:,} tokens"
-
-class SettingMenu(discord.ui.Select):
-    def __init__(self, key, choices, describe):
-        self.key = key
-        current = setting(key)
-        values = sorted({*choices, current})  # one set in an earlier version, or by hand, still shows
-        super().__init__(options=[discord.SelectOption(label=describe(v), value=str(v), default=v == current)
-                                  for v in values])
-
-    async def callback(self, interaction):
-        if not await is_admin(interaction.user):
-            return await interaction.response.send_message("Only admins can change settings", ephemeral=True)
-        change_setting(self.key, int(self.values[0]))
-        log.info(f"[SET] {interaction.user} set {self.key} to {self.values[0]}")
-        await interaction.response.edit_message(view=SettingsView(True))
-
-class SettingsView(discord.ui.LayoutView):
-    def __init__(self, admin):
-        super().__init__(timeout=SETTINGS_TIMEOUT)
-        text = discord.ui.TextDisplay
-        box = discord.ui.Container(text("### Settings"), accent_color=EXPLANATION_COLOR)
-        if admin:
-            box.add_item(text("**New status**"))
-            box.add_item(discord.ui.ActionRow(SettingMenu("STATUS_EVERY", STATUS_CHOICES, describe_status)))
-            box.add_item(text("**Context window** · how far back Rocky remembers a channel"))
-            box.add_item(discord.ui.ActionRow(SettingMenu("LOG_TOKENS", CONTEXT_CHOICES, describe_tokens)))
-        else:
-            box.add_item(text(f"**New status**\n{describe_status(STATUS_EVERY)}"))
-            box.add_item(text(f"**Context window**\n{describe_tokens(rh.LOG_TOKENS)}, how far back Rocky remembers "
-                              "a channel"))
-        box.add_item(text("-# Changes count straight away, and are kept across restarts." if admin else
-                          "-# Only admins can change these."))
-        self.add_item(box)
-
-def change_setting(key, value):
-    save_setting(key, value)
-    if key == "STATUS_EVERY" and value and not update_status.is_running() and bot.is_ready():
-        if status is None:
-            load_status()  # not loaded at startup while statuses were off — when the last one was made
-        update_status.start()
-
-@bot.tree.command(name="settings", description="See the settings — admins can change them")
-async def settings_command(interaction: discord.Interaction):
-    await interaction.response.send_message(view=SettingsView(await is_admin(interaction.user)), ephemeral=True)
 
 
 # Messages the bot has taken on, so each is answered once: at startup, catch_up() can find one on_message is already

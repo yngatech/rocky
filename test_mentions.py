@@ -17,7 +17,6 @@ import discord
 from fakes import Discord, answer, claude, isolate_rocky, patch_all, traced
 import rocky_bot as j
 import rocky_harness as rh
-import rocky_viewer
 
 
 class _BotCase(unittest.IsolatedAsyncioTestCase):
@@ -410,7 +409,7 @@ class KeepWarmTests(_BotCase):
         self.assertEqual(len(warm), warmed)
         self.assertEqual({(t["channel_id"], t["cost"], t["api_calls"][0]["purpose"]) for t in warm},
                          {(self.channel.id, self.WARM_COST, "warm")})
-        self.assertEqual(len(rocky_viewer.Files(self.dir).turns()), 2)
+        self.assertEqual(len([t for t in traces if t.get("llm") == "rocky" and not t.get("warm")]), 2)
         latest = j.find_trace(self.channel.id, self.discord.answer(again)[0], lambda t: t.get("reply"))
         self.assertEqual(latest["warm_ups"], warmed)
         kept = next(f for f in j.stats_response(latest).fields if f.name == "Kept warm")

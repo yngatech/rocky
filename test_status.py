@@ -7,6 +7,7 @@ import asyncio
 import json
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -93,6 +94,19 @@ class StatusUpdateTests(unittest.IsolatedAsyncioTestCase):
                  patch.object(j, "llm_status", AsyncMock(return_value="I feel good")) as generate:
                 await j.update_status.coro()
                 generate.assert_awaited_once_with("Testbot", j.STATUS_STARTS[turn % 3], "Speaker: dinner tonight")
+
+    async def test_status_interval_and_off(self):
+        with patch.object(j, "tried_at", datetime.now(timezone.utc) - timedelta(minutes=90)), \
+                patch.object(j, "llm_status", AsyncMock(return_value=None)) as generate:
+            await j.update_status.coro()
+            generate.assert_not_awaited()
+            with patch.object(j, "STATUS_EVERY", 60):
+                await j.update_status.coro()
+            generate.assert_awaited_once()
+        with patch.object(j, "STATUS_EVERY", 0), patch.object(j, "tried_at", None), \
+                patch.object(j, "llm_status", AsyncMock()) as generate:
+            await j.update_status.coro()
+            generate.assert_not_awaited()
 
 
 class StatusFileTests(unittest.TestCase):
