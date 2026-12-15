@@ -320,6 +320,67 @@ class OutgoingMentionTests(_BotCase):
         self.assertEqual(self.discord.answer(q2)[0].content, f"<@{moss.id}>!")
 
 
+class HistoryTests(_BotCase):
+    async def test_recall_after_rollover_checks_discord_and_keeps_excerpts_out_of_context(self):
+        async def ask(words):
+            m = self.discord.say("bot-spam", "pip", words)
+            await j.on_message(m)
+            return m
+
+        with claude(answer("Nice jar.", [("note", {"text": "private guess"})])):
+            jar = await ask("Comet lives in a blue jar.")
+        with claude(answer("Good.")):
+            for word in ("Basalt", "Quartz", "Granite", "Marble"):
+                await ask(word)
+        with patch.object(rh, "LOG_TOKENS", 100), claude(answer("Yes.")) as api:
+            await ask("Hungry?")
+        self.assertEqual(api.await_count, 1)
+        rh.flush()
+        rh.logs.clear()
+        jar.content = "Comet lives in a cobalt jar."  # Edited while the bot was offline
+        with claude(answer(calls=[("recall", {"what": "Comet jar"})]), answer("Dark blue.")) as api:
+            m = await ask("What colour was it?")
+        first, second = [c.kwargs for c in api.call_args_list]
+        self.assertIn("recall", [tool["name"] for tool in first["tools"]])
+        self.assertNotIn("Comet", json.dumps(first["messages"]))
+        self.assertIn("cobalt", json.dumps(second["messages"]))
+        self.assertNotIn("blue jar", json.dumps(second["messages"]))
+        self.assertEqual(self.discord.answer(m)[0].content, "Dark blue.")
+        trace = j.find_trace(self.channel.id, self.discord.answer(m)[0], lambda t: t.get("reply"))
+        self.assertNotIn("cobalt", json.dumps(trace))
+        with claude(answer("Not sure.")) as api:
+            await j.on_message(self.discord.say("garden", "pip", "What colour?"))
+            self.assertNotIn("recall", [tool["name"] for tool in api.call_args.kwargs["tools"]])
+        rh.flush()
+        rh.logs.clear()
+        await j.on_raw_message_delete(SimpleNamespace(channel_id=self.channel.id, message_id=jar.id))
+        rh.flush()
+        saved = json.loads((rh.LOG_DIR / f"{self.channel.id}.json").read_text())
+        self.assertNotIn("cobalt", json.dumps(saved))
+        self.assertNotIn("private guess", json.dumps(saved["archive"]))
+
+    async def test_missing_messages_never_use_local_text_and_private_thread_never_archives(self):
+        with claude(answer("Hello.")):
+            first = self.discord.say("bot-spam", "pip", "The bakery is called Sunflower")
+            await j.on_message(first)
+            await j.on_message(self.discord.say("bot-spam", "pip", "Fresh bread!"))
+        with patch.object(rh, "LOG_TOKENS", 100), claude(answer("Hi.")):
+            await j.on_message(self.discord.say("bot-spam", "pip", "Hi"))
+            q = self.discord.say("bot-spam", "pip", "!nocontext bread")
+            await j.on_message(q)
+            thread = self.discord.threads[q.id]
+            for _ in range(4):
+                await j.on_message(self.discord.say(thread, "pip", "Secret recipe", ping=False))
+        self.assertFalse(rh.logs[thread.id].archive)
+        self.assertIn(str(first.id), rh.logs[self.channel.id].archive)
+        self.channel.fetch_message.side_effect = discord.NotFound(Mock(status=404), "Gone")
+        with claude(answer(calls=[("recall", {"what": "bakery"})]), answer("I forget.")) as api:
+            await j.on_message(self.discord.say("bot-spam", "pip", "Which shop?"))
+        self.assertNotIn("Sunflower", json.dumps(api.call_args.kwargs))
+        self.assertIn("No earlier messages found.", json.dumps(api.call_args.kwargs))
+        self.assertNotIn(str(first.id), rh.logs[self.channel.id].archive)
+
+
 class KeepWarmTests(_BotCase):
     T = datetime(2026, 11, 2, 18, 0, tzinfo=timezone.utc)
     WARMED = answer(stop="max_tokens", uncached=4, cached=8996, output=0)
