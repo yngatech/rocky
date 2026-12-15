@@ -31,6 +31,7 @@ from PIL import Image
 
 import rocky_book
 import rocky_history
+import rocky_episodes
 
 j = None
 
@@ -237,6 +238,10 @@ class Log:
     bot_name: str = None                       # its name at its last turn, in the system prompt: a warm-up's is the same
     warmed: list = field(default_factory=list) # what each warm-up since its last turn cost, for that turn's Stats
     archive: dict = field(default_factory=dict)
+    pending: dict = field(default_factory=dict)   # archived pairs waiting for background review, by speaker
+    episodes: list = field(default_factory=list)
+    verified: set = field(default_factory=set)  # speakers checked this Discord session, never persisted
+    retry_after: datetime = None
     synced_at: datetime = None                 # latest timestamp loaded from disk, so post-restart sync stops there
 
     def message(self, author, text, at, to_bot=False, reply_to=None, uid=None, discord_id=None, you_said=None,
@@ -356,7 +361,7 @@ def picture_block(url):  # a data: URL, as shrunk() makes them
 # those 34 were refused with "Invalid `signature` in `thinking` block" on either of the owner's keys, and a request
 # with any of them fails — why, nobody found (not the workspace, the model, the route, the summary or the turn's text).
 # until: the last event to show — a turn's requests see the log as it was when it began, and what it's done since
-def render(log, bot_name, cache=True, until=None, draft_prompt="", recalls=None):
+def render(log, bot_name, cache=True, until=None, draft_prompt="", recalls=None, episodes=None):
     book = rocky_book.available()
     system = j.rocky_prompt(bot_name) + HARNESS.format(
         channel=log.channel, timezone=j.TIMEZONE.key, bot=bot_name, bar=BAR, think_back=", to think back" if book else "",
@@ -415,8 +420,10 @@ def render(log, bot_name, cache=True, until=None, draft_prompt="", recalls=None)
     # ended — marked only when it was last, that request after a tool call read only the system prompt and memories
     # from the cache, and paid for the whole log (~0.47¢ for 47K tokens, where a turn was ~0.05¢)
     last = max((i for i, m in enumerate(messages) if m["role"] == "user" and isinstance(m["content"], str)), default=None)
-    if cache and last is not None:
+    if (cache or episodes) and last is not None:
         messages[last] = {"role": "user", "content": mark(messages[last]["content"])}
+        if episodes and (extra := rocky_episodes.prompt(episodes)):
+            messages[last]["content"].append({"type": "text", "text": extra})
     return {"system": mark(system), "messages": messages}
 
 @dataclass
@@ -611,6 +618,7 @@ async def recall(log, what):
             m = await channel.fetch_message(int(key))
         except j.discord.NotFound:
             log.archive.pop(key, None)
+            rocky_episodes.prune(log)
             changed(log)
             continue
         except (j.discord.HTTPException, j.aiohttp.ClientError, asyncio.TimeoutError):
@@ -619,15 +627,79 @@ async def recall(log, what):
             continue
         if j.no_context(m) or not (text := j.message_text(m)):
             del log.archive[key]
+            rocky_episodes.prune(log)
             changed(log)
             continue
         line = f"{m.author.display_name}: {text}"
         if line != log.archive[key]:
+            rocky_episodes.prune(log, key)
             log.archive[key] = line
             changed(log)
         found[key] = (m.created_at, line)
     return "\n".join(html.escape(f"{when(at):%Y-%m-%d %H:%M} {line[:500]}", quote=False)
                      for key, (at, line) in found.items() if log.archive.get(key) == line) or "No earlier messages found."
+
+
+def earlier(log, waking):
+    if not log.keep or not log.space or not waking.get("uid") or str(waking["uid"]) not in log.verified:
+        return []
+    for e in reversed(log.events):
+        if e["type"] == "rocky" and not e.get("elsewhere"):
+            break
+        if e.get("woke") and e.get("uid") != waking["uid"]:
+            return []  # mixed or ambiguous turn
+    return [x for x in log.episodes if x["uid"] == str(waking["uid"])]
+
+
+async def check_exchanges(log, uid):
+    # Re-read a bounded slice before drafting, too. Don't submit text deleted while we were offline.
+    pairs = log.pending[uid]
+    authors = {key: (offset, author) for a, b, start in pairs
+               for key, offset, author in ((a, start, int(uid)), (b, 7, j.bot.user.id))}
+    channel = j.bot.get_channel(log.channel_id) or j.bot.get_partial_messageable(log.channel_id)
+    after = j.discord.utils.snowflake_time(min(map(int, authors))) - timedelta(milliseconds=1)
+    before = j.discord.Object(id=max(map(int, authors)) + 1)
+    valid = set()
+    async for m in channel.history(after=after, before=before, oldest_first=False, limit=1500):
+        key = str(m.id)
+        if key in authors:
+            offset, author = authors[key]
+            if (m.author.id == author and not j.no_context(m)
+                    and j.message_text(m) == log.archive.get(key, "")[offset:]):
+                valid.add(key)
+    if log.pending.get(uid) is not pairs:
+        return False
+    kept = [pair for pair in pairs if pair[0] in valid and pair[1] in valid]
+    if not kept:
+        del log.pending[uid]
+        return False
+    log.pending[uid] = kept
+    return True
+
+
+async def verify_episodes(log, uid):
+    # A restart or missed gateway session can hide edits and deletions. Never stall a reply for these reads.
+    verified = log.verified
+    channel = j.bot.get_channel(log.channel_id) or j.bot.get_partial_messageable(log.channel_id)
+    for x in list(log.episodes):
+        if x["uid"] != uid or x not in log.episodes:
+            continue
+        for a, b, start in x["pairs"]:
+            if x not in log.episodes:
+                break
+            for key, offset, author in ((a, start, int(uid)), (b, 7, j.bot.user.id)):
+                try:
+                    m = await channel.fetch_message(int(key))
+                except j.discord.NotFound:
+                    deleted(log.channel_id, int(key))
+                    break
+                if (m.author.id != author or j.no_context(m)
+                        or j.message_text(m) != log.archive.get(key, "")[offset:]):
+                    if key in log.archive:
+                        edited(m)
+                    break
+    if any(x["uid"] == uid for x in log.episodes):
+        verified.add(uid)
 
 
 def tools_for(log):
@@ -688,11 +760,15 @@ async def take_turn(log, waking, bot_name="rocky", typing=None, draft_memory=Non
     reacted = None  # whether its last response only reacted — none yet
     recalls = {}
     try:
+        episodes = [] if draft_memory is not None else earlier(log, waking)
+        if episodes:
+            j.note(episodes=len(episodes))
         for _ in range(1 + FOLLOW_UPS):
             seen = turn.events[-1] if turn.events else began
             # no typing while it decides, nor after a reaction: it may say nothing
             async with typing() if typing and reacted is False else contextlib.nullcontext():
-                request = render(log, bot_name, until=seen, draft_prompt=draft_prompt, recalls=recalls)
+                request = render(log, bot_name, until=seen, draft_prompt=draft_prompt, recalls=recalls,
+                                 episodes=[x if x in log.episodes else None for x in episodes])
                 if request["messages"][-1]["role"] == "assistant":
                     request["messages"].append(your_turn())
                 response = await j.llm_message(MAX_TOKENS, **request, tools=tools_for(log), **THINKING)
@@ -734,6 +810,15 @@ async def take_turn(log, waking, bot_name="rocky", typing=None, draft_memory=Non
                     turn.events.append(log.add("result", after=turn.events[-1], id=c["id"], content=result))
                     turn.shown.append(("book", remembered, None))
                     continue
+                if c["name"] == "forget" and episodes:
+                    number = call_input(c["arguments"]).get("number")
+                    if type(number) is int and -len(episodes) <= number < 0:
+                        episode = episodes[-number - 1]
+                        if episode in log.episodes:
+                            log.episodes.remove(episode)
+                            changed(log)
+                        turn.events.append(log.add("result", after=turn.events[-1], id=c["id"], content="Forgot it."))
+                        continue
                 done, result = use(log, {"function": c}, waking, draft_memory)
                 turn.events.append(log.add("result", after=turn.events[-1], id=c["id"], content=result))
                 if done and done[0] == "react":
@@ -825,7 +910,7 @@ def warming(now):
             return due[0]
     return None
 
-# After a restart, the logs that may need warming before anyone talks there: those asked within the hour
+# Load recent logs for warming, and any with background work, before anyone talks there.
 warm_loaded = False
 
 def load_warm():
@@ -836,8 +921,9 @@ def load_warm():
     since = clock() - timedelta(hours=CACHE_HOURS)
     for path in LOG_DIR.glob("*.json") if LOG_DIR.is_dir() else []:
         try:
-            asked = json.loads(path.read_text()).get("asked")
-            if asked and datetime.fromisoformat(asked) > since:
+            saved = json.loads(path.read_text())
+            asked = saved.get("asked")
+            if saved.get("pending") or saved.get("episodes") or (asked and datetime.fromisoformat(asked) > since):
                 log_for(SimpleNamespace(id=int(path.stem), name=None, guild=None))  # its name and space are saved
         except (OSError, ValueError) as e:
             j.log.warning(f"Reading {path.name} for warming failed: {e}")
@@ -885,7 +971,7 @@ def save_log(log):
     log_saves.pop(log.channel_id, None)
     saved = {"channel": log.channel, "space": log.space, "next_n": log.next_n, "ids": log.ids, "shown": log.shown,
              "seeded": log.seeded, "asked": plain(log.asked), "code": log.code, "bot_name": log.bot_name,
-             "warmed": log.warmed, "archive": log.archive,
+             "warmed": log.warmed, "archive": log.archive, "pending": log.pending, "episodes": log.episodes,
              "events": [{k: plain(v) for k, v in e.items()} for e in log.events]}
     j.write_json(LOG_DIR / f"{log.channel_id}.json", saved)
 
@@ -919,6 +1005,9 @@ def log_for(channel, memories=True):
         log.archive = saved.get("archive", {}) if log.space else {}
         if not getattr(channel, "name", None):  # only its id: a thread's log, found by its first message
             log.channel = saved.get("channel", log.channel)
+        if log.space:
+            log.pending, log.episodes = saved.get("pending", {}), saved.get("episodes", [])
+            rocky_episodes.prune(log)
         log.asked = saved.get("asked") and datetime.fromisoformat(saved["asked"])
         log.events = [e | {"at": datetime.fromisoformat(e["at"])} if e.get("at") else e for e in saved["events"]]
         log.code, log.bot_name, log.warmed = saved.get("code"), saved.get("bot_name"), saved.get("warmed", [])
@@ -1052,6 +1141,7 @@ def reacted(channel_id, message_id, emoji, author, added=True, uid=None):
 def edited(m, to_bot=False):
     for log in logs_with(m.channel.id, m.id):
         if str(m.id) in log.archive:
+            rocky_episodes.prune(log, str(m.id))
             if not j.no_context(m) and (text := j.message_text(m)):
                 log.archive[str(m.id)] = f"{m.author.display_name}: {text}"
             else:
@@ -1098,6 +1188,7 @@ def reacts_to(call, n):
 def deleted(channel_id, message_id):
     for log in logs_with(channel_id, message_id):
         if log.archive.pop(str(message_id), None) is not None:
+            rocky_episodes.prune(log)
             changed(log)
             continue
         if (on := log.ids.get(str(message_id))) is None:
