@@ -72,7 +72,7 @@ class Deploy(unittest.TestCase):
         # Something else fast-forwards the clone before run.py's own check can: it restarts the bot all the same.
         # The commit reaches master upstream only after the clone has it, so run.py never pulls it itself.
         git(upstream, "checkout", "-q", "-b", "side")
-        outside = commit(upstream, {"viewer/app.js": "js"})
+        outside = commit(upstream, {"rocky_harness.py": "py"})
         git(upstream, "checkout", "-q", "master")
         git(clone, "fetch", "-q", str(upstream), "side")  # by path, so it races run.py's fetch for no ref
         git(clone, "merge", "-q", "--ff-only", outside)

@@ -21,14 +21,14 @@ DISCORD_TOKEN_JEV=your_discord_bot_token
 ANTHROPIC_API_KEY=your_claude_api_key
 ANTHROPIC_API_KEY_EVAL=another_claude_api_key
 STATUS_CHANNEL_ID=channel_to_post_statuses_in
+STATUS_EVERY=1440
 TIMEZONE=Europe/London
-ROCKY_VIEWER_PORT=8350
 ```
 
 - `ANTHROPIC_API_KEY` is the bot's, and it won't start without one. `rocky_replay.py` uses `ANTHROPIC_API_KEY_EVAL`, and won't run without it rather than use the bot's. Make each in its own Claude Console workspace, so replays have their own usage, limits and cache, and can't use up the bot's rate limit.
 - `STATUS_CHANNEL_ID` (optional): each new status is also posted there (see Status).
+- `STATUS_EVERY` (optional, default 1440 minutes): how often a new status is made; `0` to turn statuses off.
 - `TIMEZONE` (an IANA name, UTC if unset): the clock the times in Rocky's log and the bar's hours are on.
-- `ROCKY_VIEWER_PORT` (off if unset): serves the page of Rocky's logs on that port while the bot runs (see Rocky's logs).
 
 Optional files next to `rocky_bot.py`, all gitignored. Lists are one entry per line, `#` for comments; restart the bot to pick up changes.
 
@@ -36,7 +36,7 @@ Optional files next to `rocky_bot.py`, all gitignored. Lists are one entry per l
 - `rocky_body.txt`: the book's narration of what Rocky looks like and is made of, a paragraph per passage with blank lines between, so he knows drawings of himself. Shown as narration, apart from his lines.
 - `rocky_book.txt`: the novel as text, a paragraph a line, for `think_back`. `uv run --with-requirements requirements.txt python rocky_book.py` cuts it into `rocky_book.json` (gitignored too), which is what the bot reads, and picks up new or rebuilt without a restart; without that file Rocky has no `think_back` and isn't told of it.
 - `dm_users.txt`: Discord user IDs whose DMs get answered, no mention needed. Other DMs are ignored. What's said in DMs never makes it into a status.
-- `admins.txt`: Discord user IDs who can change `/settings` and use `/nudge`, as well as the bot's owner in Discord's developer portal.
+- `admins.txt`: Discord user IDs who can use `/nudge`, as well as the bot's owner in Discord's developer portal.
 
 In the Discord developer portal, enable **Message Content Intent**. The bot needs **Read Message History** (to rebuild history and catch up after a restart), **Add Reactions** (for Rocky's `react`) and **Create Public Threads** (for `!nocontext`).
 
@@ -61,7 +61,6 @@ Rocky can ping people by writing `@` and their full display name (`@Pip Meadow, 
 ## Commands
 
 - `/nudge` lets a bot admin privately preview what Rocky would say if he joined the conversation on his own. Run it in a server channel without tagging him. Use `/nudge prompt:keep it short` to guide just this draft. Leave the prompt blank to let Rocky decide. The prompt stays out of Context and channel history. He reads his usual channel history and can look at pictures, without showing a typing indicator. **Send** posts the preview as a new message without pinging anyone, applies any memory changes and adds the reactions shown. The draft disappears if you choose **Cancel**, wait five minutes or the bot restarts. If Rocky has taken another turn in the channel or his proposed memory changes conflict with a newer turn, run `/nudge` again. Drafting uses model credit even if you cancel. For an unsent draft, the daily log keeps only the request and cost details.
-- `/settings` shows how often a new status is made (`STATUS_EVERY`) and Rocky's context window (`LOG_TOKENS`), visible only to you. Admins get a menu under each: a status every 1 to 24 hours, or off, and a window of 25K to 90K tokens. A smaller window takes effect after Rocky's next turn, when the oldest half of its log goes; a much smaller one can take a few turns, halving each time. Kept in `settings.json` (gitignored). The menus stop working after 15 minutes or a restart. Works in a DM too.
 
 Right-click (long-press on mobile) a reply, the message that woke Rocky, or a posted status and pick from **Apps** for answers only you see:
 
@@ -85,8 +84,8 @@ Sonnet is Rocky, in every channel and DM. Each channel is Rocky's own conversati
   - `think_back` finds the passages of the novel that best match what Rocky wants to remember (BM25 over 200-word passages), and gives him the best 3 as Grace's telling of what he lived. They stay in his log like a look's pictures, but Context shows only that he thought back.
   - For `bar`, `order`, `look` and `think_back`, what Rocky writes waits for the result, so it can't promise a pint the bar won't serve.
 - **Memories**: facts are kept in `rocky_memories.json` (gitignored), shared by a server's channels, each DM its own. They're shown in a `<memories>` block before the log, a snapshot only rebuilt after a quiet stretch (below); facts kept or forgotten since are in the log as its calls.
-- **The cache**: nothing earlier in the log is ever rewritten, so each request starts with the one before it and the prompt cache covers all but the newest events. The cache is only rebuilt when the log outgrows `LOG_TOKENS` (90K, counted at `CHARS_PER_TOKEN`, 2.2 characters a token; set in `/settings`) and its oldest half goes, or after an hour without a request, when it has expired anyway. A picture Rocky looked at counts ~1400 tokens. A deleted message is marked straight away (`<deleted id="12"/>`), since Rocky already saw it, and blanked, with its edits, after a quiet stretch: at the next warm-up, or at a turn after the cache has gone.
-- **Keeping it warm**: a channel Rocky spoke in within the last `KEEP_WARM_HOURS` (25, or 0 to disable) gets a warm-up 50 minutes after its last request. It reads up to the last cache mark with no output (`max_tokens` 0), resetting the cache's hour. On Sonnet 5.5, refreshing an unchanged 75K-token prefix costs ~$0.0075, against ~$0.30 to write it for an hour. A changed prefix can mean a new write even on a warm-up. One channel a minute, none while a turn or status is being made or out of credit, and after a restart only those whose hour isn't up. Each is its own line in `logs/` (`"warm": true`), never a turn on the Rocky page or in the actions.
+- **The cache**: nothing earlier in the log is ever rewritten, so each request starts with the one before it and the prompt cache covers all but the newest events. The cache is only rebuilt when the log outgrows `LOG_TOKENS` (90K, counted at `CHARS_PER_TOKEN`, 2.2 characters a token) and its oldest half goes, or after an hour without a request, when it has expired anyway. A picture Rocky looked at counts ~1400 tokens. A deleted message is marked straight away (`<deleted id="12"/>`), since Rocky already saw it, and blanked, with its edits, after a quiet stretch: at the next warm-up, or at a turn after the cache has gone.
+- **Keeping it warm**: a channel Rocky spoke in within the last `KEEP_WARM_HOURS` (25, or 0 to disable) gets a warm-up 50 minutes after its last request. It reads up to the last cache mark with no output (`max_tokens` 0), resetting the cache's hour. On Sonnet 5.5, refreshing an unchanged 75K-token prefix costs ~$0.0075, against ~$0.30 to write it for an hour. A changed prefix can mean a new write even on a warm-up. One channel a minute, none while a turn or status is being made or out of credit, and after a restart only those whose hour isn't up. Each is its own line in `logs/` (`"warm": true`), never a turn in the actions.
 - **Updates**: when the bot starts on new code, each log is told of commits to `rocky_harness.py` since it last was, by subject alone (`<update>give Rocky a bar to order drinks from</update>`), so Rocky knows what changed if asked but doesn't announce it. A commit whose message has the line `Rocky-update: none` isn't told: plumbing he needn't hear of.
 
 Images and links are shown as tags: a link by its embed's title, or its site and path words until Discord adds the embed (`[gif: Azumanga Daioh Sakai: 100% Real, True, Based]`, `[link: <headline>]`), attachments and stickers as `[photo]`, `[video]`, `[sticker: name]`, and standalone embeds as `[embed: ...]`, cut to `EMBED_WORDS` (20) words. Rocky can `look` at the pictures.
@@ -95,7 +94,7 @@ After a restart, a channel's log catches up missed messages from its last `HISTO
 
 ## Status
 
-Every `STATUS_EVERY` (180) minutes the bot makes a new custom status, written as the rest of a diary entry that starts "I feel", "I'm thinking about" or "I wonder", in turn, by Rocky in one Sonnet request.
+Every `STATUS_EVERY` (1440) minutes the bot makes a new custom status, written as the rest of a diary entry that starts "I feel", "I'm thinking about" or "I wonder", in turn, by Rocky in one Sonnet request.
 
 - Every status has the last `STATUS_CHAT` (8) messages from the most recently active channel in view, and the last `STATUS_RECENT` (7) statuses, so it writes about that day instead of saying the same thing again. If the request fails, it keeps the previous status.
 - A new one is only made once someone has said something since the last, so a quiet stretch costs nothing.
@@ -103,34 +102,11 @@ Every `STATUS_EVERY` (180) minutes the bot makes a new custom status, written as
 - The latest is kept in `status.json` (gitignored), with the few before it, so a restart shows it again.
 - Out of credit, it shows "out of credit". Just after starting it shows as idle with "waking up" until it has caught up (about 20 seconds).
 
-Set `STATUS_EVERY = 0`, or turn it off in `/settings`, to leave the status alone.
+Set `STATUS_EVERY=0` in `.env` to leave the status alone.
 
 ## Logs
 
 Every message the bot handles is written as one JSON line to `logs/YYYY-MM-DD.jsonl`: who said what, the request Rocky was sent as Context shows it (`context`), what it said and reacted with, every API call with its purpose, cost, why it stopped and its message id, and the cost of them all. A Rocky turn keeps its events from Rocky's log in `rocky_events`. `logs/` holds what people said in the server, so it's gitignored: keep it local and delete old days whenever.
-
-### Rocky's logs
-
-`rocky_viewer.py` is a web page for looking into Rocky: a channel's log as Rocky sees it, with its thinking folded away, tool calls and results, and each turn's cost, tokens, cache reads and time; every turn it has taken, newest first, from `logs/`; and its memories, now and as in its `<memories>` snapshot. The open page picks up changes every few seconds.
-
-```bash
-python rocky_viewer.py                    # http://127.0.0.1:8350, this checkout's files
-python rocky_viewer.py --root ../jevbot   # another checkout's
-```
-
-With `ROCKY_VIEWER_PORT` set, the bot serves it too. It listens on 127.0.0.1 only and shows what people said, so it's for this machine; to open it to others, put something in front that checks who's asking first (Cloudflare Tunnel with Cloudflare Access, say), never the bare port.
-
-### Reactions
-
-`reactions.py` reports how people reacted to what the bot posted. It reads `logs/` for replies and statuses, then fetches their reactions from Discord as they are now. Replies are broken down by writer, and Jev's in older logs by length, with statuses apart and the most-reacted posts at the end. 👎 is a Rocky meme as often as a complaint, so it's counted apart: "besides 👎" is the share of posts with some other reaction. "audience" is how many other people spoke in the channel in the 30 minutes after a post (`AUDIENCE_MINUTES`), so a quiet evening can be told apart from a flop.
-
-```bash
-python reactions.py                 # everything in logs/
-python reactions.py --days 7 --top 20
-python reactions.py --logs ../jevbot/logs   # another checkout's logs
-```
-
-It runs alongside the bot on the same token and costs nothing. The most-reacted list prints what was said, so keep its output local.
 
 ## Testing
 
@@ -140,7 +116,7 @@ Tests run offline:
 uv run --with-requirements requirements.txt python -m unittest
 ```
 
-They use synthetic logs, Discord messages and API results: `test_harness.py` for Rocky's log and turns, `test_llm.py` for its requests and statuses, `test_mentions.py` for routing, history, catch-up, pings and keeping the cache warm, `test_actions.py` for messages answered end to end and Context, Stats and Diagnostics on what was posted, `test_status.py`, `test_settings.py`, `test_viewer.py`, `test_reactions.py` and `test_replay.py`.
+They use synthetic logs, Discord messages and API results: `test_harness.py` for Rocky's log and turns, `test_llm.py` for its requests and credit checks, `test_mentions.py` for routing, catch-up, pings and keeping the cache warm, `test_actions.py` for messages answered end to end and Context, Stats and Diagnostics on what was posted, `test_status.py`, `test_run.py` and `test_replay.py`.
 
 `rocky_replay.py` replays messages to Rocky on a copy of the live channel log, its memories, `rocky_lines.txt` and `rocky_body.txt`, and prints its tool calls and results, reactions and what it said. Nothing is written back, and its thinking isn't printed. In a worktree it reads the files of the checkout its `.env` links to.
 

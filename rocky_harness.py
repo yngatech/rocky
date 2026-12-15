@@ -39,8 +39,7 @@ def bind(bot_module):
     global j
     j = bot_module
 
-LOG_TOKENS = 90_000         # a log's size before its oldest half goes, set in /settings
-MAX_LOG_TOKENS = 90_000     # the most /settings allows
+LOG_TOKENS = 90_000         # a log's size before its oldest half goes
 CHARS_PER_TOKEN = 2.2       # estimate for our chat — a log is measured in characters, LOG_TOKENS turned into them
 EVENT_CHARS = 60            # what an event's tags and attributes add to its text, counting a log's characters
 FILL = 0.5                  # a new log, filled from the channel's history up to this share of LOG_TOKENS
@@ -64,7 +63,7 @@ FRAME_COUNT = 1000          # and most of its frames: ~0.3s of CPU at most, and 
                             # Counting its frames still reads all of it: ~1s for 20MB of 1-pixel frames
 PICTURE_CHARS = 1400 * 2.2  # a picture in the log, counted as text for its size (chars): its most tokens, in chars
 SAVE_AFTER = 2              # seconds after a change before a log or the memories are written, so a burst writes once
-# Adaptive thinking at low effort, with summaries kept for the viewer.
+# Adaptive thinking at low effort, with summaries kept in the log.
 THINKING = {"thinking": {"type": "adaptive", "display": "summarized"}, "output_config": {"effort": "low"}}
 LOG_DIR = Path(__file__).parent / "rocky_logs"          # a channel's log each, gitignored
 MEMORY_PATH = Path(__file__).parent / "rocky_memories.json"
