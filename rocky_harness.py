@@ -64,11 +64,7 @@ FRAME_COUNT = 1000          # and most of its frames: ~0.3s of CPU at most, and 
                             # Counting its frames still reads all of it: ~1s for 20MB of 1-pixel frames
 PICTURE_CHARS = 1400 * 2.2  # a picture in the log, counted as text for its size (chars): its most tokens, in chars
 SAVE_AFTER = 2              # seconds after a change before a log or the memories are written, so a burst writes once
-# It thinks first. Without thinking, Haiku narrated in 3 of 57 eval turns ("Pip asked a plain question, so I answer
-# that one"); given a say tool for its message instead, it didn't, but thinking with that tool it sometimes did nothing
-# (5 of 57). Thinking and speaking its turn: no narration in 57, reply-or-react right as often, for 0.021¢ a turn
-# where no thinking was 0.015¢, and ~2s slower. Through OpenRouter that was its reasoning effort "low"; to Anthropic,
-# adaptive thinking at low effort, with its summary, as OpenRouter had it: the viewer shows it.
+# Adaptive thinking at low effort, with summaries kept for the viewer.
 THINKING = {"thinking": {"type": "adaptive", "display": "summarized"}, "output_config": {"effort": "low"}}
 LOG_DIR = Path(__file__).parent / "rocky_logs"          # a channel's log each, gitignored
 MEMORY_PATH = Path(__file__).parent / "rocky_memories.json"
@@ -76,64 +72,6 @@ HERE = Path(__file__).parent
 UPDATES_FROM = ["rocky_harness.py"]  # changes to Rocky: commits touching these come to its logs as <update>s
 NO_UPDATE = "Rocky-update: none"     # a line of its own in a commit's message keeps it from them: plumbing he needn't hear of
 
-# Its last paragraph is for secrets. Without it, on a live-length log, "pick a number and don't tell us" got "Rocky pick
-# seven" 4 times in 5, and a secret animal was named in its thinking once in 6, so asked later it made one up. Told to
-# keep the secret in its thinking, it did whenever it thought — but at low effort it thought in only 4 of 8 replays of
-# a live "pick a number", and at medium in none, so the others only reacted 🤫 with nothing picked. A note is a tool
-# call, and those it makes without thinking: replayed with note, it noted a number 8 times in 8 and an animal 6 in 6,
-# and named the noted one when asked in 12 of 14. Told to leave it out "until they ask for it", it then wouldn't say
-# whether a guess was right — live, the right guess got 🤫, and "was that a yes" "Rocky not say yes or no", 6 times in 6
-# replayed. Told to play fair, checking each guess against its note: "yes. Four. You got it" 6 in 6.
-# The bar's paragraph: told only to "say what happened", it answered a closed bar with just a 🍺 in 3 of 3 replays;
-# told to say it in words, it did in 8 of 8.
-# The bar's names: with no story of its own, asked what happened to the Blip-A it read the bar's menu, 3 of 3; told
-# its story and that the bar and drinks are only named after it, it called bar for none of 120 story questions, and
-# still went to the bar (bar or order) for a drink or the hours, 18 of 18. Asked "what's the Petrova line?" on the live
-# log, it read the bar's sour 9 times in 9, until the paragraph named that and the other drinks' names too.
-# <update>s: told to bring one up "only when it's what's being talked about or someone asks", it told "anything new
-# with you today?" about the bar in 1 of 5 replays; told to when they ask what's new, 6 of 6. Asked about lunch, it
-# announced it in none of 11.
-# An <update>'s words count: on a log that ended with Rocky refusing to talk about his ship, after "give Rocky his own
-# story, so he answers about his ship and Astrophage instead of the bar's drinks" he only reacted 🤔 to "where's your
-# ship" or "how did you and Grace meet" in 10 of 18; after "give Rocky his own story: his home, his ship,
-# Astrophage and Grace", 2 of 18, and with no update, 3 of 18.
-# think_back: asked 8 things from the book that his story and facts don't say, 3 times each, he got 1 of 24 right
-# without it on a fresh chat; with it, 11 of 24 there and 11 on the live log. BM25 over the words he looks for found a
-# passage that answers it in the top 3 for 17 of 29 questions, as well as local embedding models did (15 to 18). Told
-# to think back "even when you think you know", he did for 18 of 24 fresh and 21 of 24 live; never for everyday chat
-# or the bar, nor on a fresh chat for what his facts say, though for 5 of 6 of those live (and answered them right).
-# Asked to look for the "words it would use", his look-ups read like the book's narration, and found more.
-# Told that what comes back is "there so you get it right, not for you to pass on", he thought back for 6 and 8 of 28
-# narrow questions on a fresh chat, where before 2 to 5, and its details came out in the answers; told only to answer
-# what they asked, not everything it tells him, he thought back for 4.
-# look: until it looks, a picture is a [photo] tag. Told to look and write nothing yet, on the live log it looked at a
-# synthetic photo sent to it 6 times in 6 and said what was in it (pepperoni pizza; a sign's words); with no picture,
-# it didn't look. A gif (public ones) sent to it, it looked at 16 of 16 times on a fresh chat and the live log, and
-# seeing 9 of its frames said what happens in it (a mic thrown, a bear tumbling away) all 16; shown its first frame,
-# 0 of 9 did. Asked what's in one said before, it looked 15 of 15; one said in passing, 0 of 6. Told they were "moments
-# from it in order, left to right and then down", it narrated its turn ("Rocky answers Pip") 4 of 9 times asked on a
-# fresh chat; told "9 moments of it in order", 2 of 16, and 0 of 4 live (with the first frame, 0 of 12 fresh).
-# Reacting, then speaking: a response ends at its first tool call, and it reacts before it writes. While a reaction
-# ended its turn, told to write first or not, 1 of 729 live turns reacted and spoke, and 246 only reacted, to questions
-# too. Now it sees what a reaction did, as after any call, and speaks then. Replayed on the live log (8 questions, 4
-# requests and 8 thanks, laughs and nods, 3 times each, after the <update> it got): words for 24 of 24 questions, where
-# they had 11, and 12 of 12 requests, where 8 — and for 24 of 24 of the thanks and laughs, where 2, as they already had
-# on a fresh chat, before and after. Told, in the react line or the result, that it could end its turn with nothing, or
-# with the reaction as its answer, a reaction alone stayed rare (0 to 5 of 24 of those), so the result stays
-# "Reacted.". It never said it reacted, but in 5 or 6 of 24 its words echoed the emoji ("thumbs up back").
-# Words when spoken to: told that most of what isn't a question or a request "a friend would just react to", with a
-# list of such messages, it only reacted in about half its live turns, to some questions too. Told to answer in words,
-# and to react alone only when words would add nothing, 16 kinds of message to it (questions, requests, a greeting, its
-# name, a correction, a tease, news, a moan, thanks, a laugh, replies to it) replayed on a fresh chat only got a
-# reaction in 1 of 60, where they had in 9 of 60. On the live log the wording alone moved little: 20 of 60, where the
-# old had 26 and 29, and other wordings tried had 30 to 36. Saying many earlier turns had only reacted where words
-# were wanted changed nothing (36 of 60 either way). The <update> after all those turns did it:
-# after "Rocky now answers in words when he's spoken to, not with only a reaction", 0 of 60; "have Rocky answer in
-# words when he's spoken to, not with only a reaction", 3 of 60; "reword what Rocky's prompt says about reacting", 15
-# of 60. Replies stayed as long, about 13 words.
-# Several at once: two questions to it from two people before its turn, replayed on the live log. Told only the newest
-# was its to answer (and the other not marked), it answered one of them in 3 of 9 — once the one it wasn't woken by —
-# and both in none. Told to answer all of them, saying who's who, both in 3 of 9; the rest, on both, only reacted.
 HARNESS = """
 
 This is #{channel} on Discord, as it happens. People's messages come to you as <message> elements: who sent it (from), when (at, {timezone} time), its number (id), and the message it replies to (reply_to). to="you" marks one sent to you — tagging you, or replying to you. woke_you="yes" marks each that woke you. The ones since your last turn are what you're answering now — several, when they came at once: answer them all in your one message, saying who's who. Older ones have had their turn. Reactions, edits and deletions show up as they happen: an <edit> marked to="you" made its message one to you. Your own earlier messages are your turns. An <update> is a change to you, like a new tool, at the point it happened: tell them about it when they ask what's new with you, or it's what's being talked about, but don't announce it out of nowhere.
@@ -256,23 +194,13 @@ def memory(space):
     global memories_loaded
     if not memories_loaded:
         memories_loaded = True
-        try:
-            memories.update(json.loads(MEMORY_PATH.read_text()))
-        except FileNotFoundError:
-            pass
-        except Exception as e:  # unreadable — start again, and keep the file for a look
-            j.log.warning(f"Loading {MEMORY_PATH.name} failed: {e}")
+        memories.update(j.read_json(MEMORY_PATH) or {})
     return memories.setdefault(space, {"next": 1, "facts": []})
 
 def save_memories():
     global memories_save
     memories_save = None
-    try:
-        tmp = MEMORY_PATH.with_suffix(".tmp")
-        tmp.write_text(json.dumps(memories, ensure_ascii=False, indent=1) + "\n")
-        tmp.replace(MEMORY_PATH)
-    except OSError as e:
-        j.log.warning(f"Writing {MEMORY_PATH.name} failed: {e}")
+    j.write_json(MEMORY_PATH, memories, indent=1)
 
 def memories_changed():
     global memories_save
@@ -311,13 +239,15 @@ class Log:
     keep: bool = True                          # saved in LOG_DIR — not one for a single answer (apart)
     bot_name: str = None                       # its name at its last turn, in the system prompt: a warm-up's is the same
     warmed: list = field(default_factory=list) # what each warm-up since its last turn cost, for that turn's Stats
+    synced_at: datetime = None                 # latest timestamp loaded from disk, so post-restart sync stops there
 
     def message(self, author, text, at, to_bot=False, reply_to=None, uid=None, discord_id=None, you_said=None,
-                older=None):
+                older=None, users=None, roles=None):
         e = {"type": "message", "n": self.next_n, "author": author, "uid": uid, "at": at, "text": text,
              "to_bot": to_bot, "reply_to": reply_to, "you_said": you_said}
-        if older:
-            e["older"] = older
+        for k, v in (("older", older), ("users", users), ("roles", roles)):
+            if v:
+                e[k] = v
         self.next_n += 1
         self.events.append(e)
         if discord_id:
@@ -396,25 +326,12 @@ def memories_text(log):
         return "<memories>\nNothing yet.\n</memories>"
     return "<memories>\n" + "\n".join(f"[{f['n']}] {f['about']}: {f['fact']}" for f in log.shown) + "\n</memories>"
 
-# Its thinking as the log keeps it, in the shape it first came in (OpenRouter's reasoning_details: a summary and a
-# signature each), and as the Messages API takes and gives it. The log isn't migrated: blocks are kept as they come,
-# and go back as they are kept — signed, and checked by Anthropic.
-def thinking_block(kept):
-    if kept["type"] == "reasoning.encrypted":
-        return {"type": "redacted_thinking", "data": kept["data"]}
-    return {"type": "thinking", "thinking": kept["text"], "signature": kept["signature"]}
-
+# Anthropic's native thinking blocks, kept unaltered and sent back unchanged for the turn in progress.
 def kept_thinking(blocks):
-    kept = []
-    for b in blocks:
-        if b.type == "thinking":
-            kept.append({"type": "reasoning.text", "text": b.thinking, "signature": b.signature})
-        elif b.type == "redacted_thinking":
-            kept.append({"type": "reasoning.encrypted", "data": b.data})
-    return [k | {"format": "anthropic-claude-v1", "index": i} for i, k in enumerate(kept)] or None
+    kept = [{"type": "thinking", "thinking": b.thinking, "signature": b.signature} if b.type == "thinking" else
+            {"type": "redacted_thinking", "data": b.data} for b in blocks if b.type in ("thinking", "redacted_thinking")]
+    return kept or None
 
-# A call's arguments as kept, for its tool_use: through OpenRouter, a call cut off mid-way was kept as it was, half
-# written — as no arguments, so the log can still be sent
 def call_input(arguments):
     try:
         args = json.loads(arguments)
@@ -464,7 +381,7 @@ def render(log, bot_name, cache=True, until=None, draft_prompt=""):
     for i, e in enumerate(log.events[:end]):
         if e["type"] == "rocky":
             flush()
-            content = [thinking_block(kept) for kept in e.get("reasoning") or []] if i >= current else []  # first
+            content = list(e.get("reasoning") or []) if i >= current else []  # first
             if e["text"]:
                 content.append({"type": "text", "text": e["text"]})
             content += [{"type": "tool_use", "id": c["id"], "name": c["name"], "input": call_input(c["arguments"])}
@@ -803,11 +720,6 @@ def chars(log):
 def fill_chars():
     return LOG_TOKENS * CHARS_PER_TOKEN * FILL
 
-# rocky_bot's history entries as they'd count in a log: each message, and Rocky's reply or reaction under it
-def entry_chars(entries):
-    return sum(len(h.get("content") or "") + EVENT_CHARS
-               + (len(h.get("reply") or "") + EVENT_CHARS if "reply" in h or "reaction" in h else 0) for h in entries)
-
 def jump(log):
     if chars(log) <= LOG_TOKENS * CHARS_PER_TOKEN:
         return False
@@ -832,6 +744,8 @@ def tidy(log):
     for e in log.events:
         if e["type"] == "message" and e["n"] in gone:
             e["gone"], e["text"] = True, ""
+            e.pop("users", None)
+            e.pop("roles", None)
     log.events[:] = [e for e in log.events if not (e["type"] in ("edit", "deleted") and e["on"] in gone)]
     for e in log.events:  # and what it saw of their pictures
         if e["type"] == "result" and e.get("on") in gone and e.get("pictures"):
@@ -918,13 +832,7 @@ def save_log(log):
              "seeded": log.seeded, "asked": plain(log.asked), "code": log.code, "bot_name": log.bot_name,
              "warmed": log.warmed,
              "events": [{k: plain(v) for k, v in e.items()} for e in log.events]}
-    try:
-        LOG_DIR.mkdir(exist_ok=True)
-        path = LOG_DIR / f"{log.channel_id}.json"
-        path.with_suffix(".tmp").write_text(json.dumps(saved, ensure_ascii=False) + "\n")
-        path.with_suffix(".tmp").replace(path)
-    except OSError as e:
-        j.log.warning(f"Writing the log for #{log.channel} failed: {e}")
+    j.write_json(LOG_DIR / f"{log.channel_id}.json", saved)
 
 def changed(log):
     if log.keep and log.channel_id not in log_saves:
@@ -958,6 +866,7 @@ def log_for(channel, memories=True):
         log.asked = saved.get("asked") and datetime.fromisoformat(saved["asked"])
         log.events = [e | {"at": datetime.fromisoformat(e["at"])} if e.get("at") else e for e in saved["events"]]
         log.code, log.bot_name, log.warmed = saved.get("code"), saved.get("bot_name"), saved.get("warmed", [])
+        log.synced_at = max((e["at"] for e in log.events if e.get("at")), default=None)
         updated(log)
     except FileNotFoundError:
         log.code = head()  # a new log starts as Rocky is now
@@ -1007,9 +916,7 @@ def apart(name, channel_id):
 
 # Updates: commits to UPDATES_FROM since a log's last, as <update>s at its end — appended, so the cache keeps all
 # before them. Only the subject, without its scope or PR number ("give Rocky a bar to order drinks from"): the repo is
-# public, but bodies are long. A log from before updates were told gets every one since its first event, each where
-# it happened — that rewrites the log, but only once, at the deploy that changed the prompt to tell of them, which
-# rewrote the cache anyway.
+# public, but bodies are long.
 def git(*args):
     try:
         return subprocess.run(["git", *args], cwd=HERE, capture_output=True, text=True, timeout=10, check=True).stdout
@@ -1020,11 +927,10 @@ def git(*args):
 def head():
     return (git("rev-parse", "HEAD") or "").strip() or None
 
-def updates(since_commit=None, since=None):
-    span = [f"{since_commit}..HEAD"] if since_commit else [f"--since={since.isoformat()}", "HEAD"]
+def updates(since_commit):
     found = []
-    for line in (git("log", "--reverse", "--invert-grep", f"--grep=^{NO_UPDATE}$", "--format=%H%x00%ct%x00%s", *span,
-                     "--", *UPDATES_FROM) or "").splitlines():
+    for line in (git("log", "--reverse", "--invert-grep", f"--grep=^{NO_UPDATE}$", "--format=%H%x00%ct%x00%s",
+                     f"{since_commit}..HEAD", "--", *UPDATES_FROM) or "").splitlines():
         commit, at, subject = line.split("\0", 2)
         found.append({"commit": commit, "at": datetime.fromtimestamp(int(at), timezone.utc),
                       "subject": re.sub(r"^[\w ,/-]+: |\s*\(#\d+\)$", "", subject)})
@@ -1034,17 +940,9 @@ def updated(log):
     now = head()
     if not now or now == log.code:
         return False
-    first = next((e["at"] for e in log.events if e.get("at")), None)
-    new = updates(log.code) if log.code else updates(since=first) if first else []
+    new = updates(log.code) if log.code else []
     for u in new:
-        if log.code:
-            log.add("update", **u)
-            continue
-        # where it happened: before the first event after it, but never between a turn's calls and their results
-        i = next((i for i, e in enumerate(log.events) if e.get("at") and e["at"] > u["at"]), len(log.events))
-        while i < len(log.events) and log.events[i]["type"] == "result":
-            i += 1
-        log.events.insert(i, {"type": "update", **u})
+        log.add("update", **u)
     log.code = now
     changed(log)
     if new:
@@ -1077,18 +975,20 @@ def observe(m, log=None):
         elif reply_to is None and log.space:  # a !nocontext one shows nothing from outside it
             older = replied_outside(m)
     e = log.message(m.author.display_name, text, m.created_at, to_bot=j.should_respond(m), reply_to=reply_to,
-                    uid=m.author.id, discord_id=m.id, you_said=you_said, older=older)
+                    uid=m.author.id, discord_id=m.id, you_said=you_said, older=older,
+                    users=j.mentioned_users(m), roles=[r.name for r in m.role_mentions])
     if m.channel.id != log.channel_id:
         e["in"] = m.channel.id
     changed(log)
     return e
 
 # Someone's reaction on a message in a log, added or taken off
-def reacted(channel_id, message_id, emoji, author, added=True):
+def reacted(channel_id, message_id, emoji, author, added=True, uid=None):
     for log in logs_with(channel_id, message_id):
         if (on := log.ids.get(str(message_id))) is not None:
             log.add("reaction", on=on, you_said=log.rocky_text(message_id) if on == "you" else None, emoji=emoji,
-                    author=author or "someone", removed=not added)
+                    author=author or "someone", removed=not added,
+                    **({"uid": uid} if uid is not None and author else {}))
             changed(log)
 
 # A message edited. to_bot: the edit made it one to Rocky, and wakes him (rocky_bot.on_raw_message_edit). One edited
@@ -1101,7 +1001,10 @@ def edited(m, to_bot=False):
         last = next((e["text"] for e in reversed(log.events)
                      if e["type"] == "message" and e["n"] == n or e["type"] == "edit" and e["on"] == n), None)
         if text and (text != last or to_bot):
-            log.add("edit", on=n, text=text, **({"to_bot": True} if to_bot else {}))
+            extra = {k: v for k, v in (("to_bot", True if to_bot else None),
+                                       ("users", j.mentioned_users(m)),
+                                       ("roles", [r.name for r in m.role_mentions])) if v}
+            log.add("edit", on=n, text=text, **extra)
             changed(log)
 
 # Whether Rocky has had m to answer: it, or an edit to it, was to him, or he reacted to it. None if no log has it.
@@ -1145,38 +1048,57 @@ def spoke_elsewhere(channel, text, sent):
     log.ids[str(sent.id)] = "you"
     changed(log)
 
-# The first time a channel's log is needed, what the channel's history already holds goes in before what was seen live;
-# after that (a restart), messages it never saw are added at the end. entries: rocky_bot's history entries, oldest
-# first. Nothing already in the log changes.
-def sync(log, entries):
-    missing = [h for h in entries if h.get("id") and str(h["id"]) not in log.ids]
+# Seed a new log from Discord history (newest first), or insert messages missed while offline right after what was
+# loaded from disk (synced_at) so live post-restart messages keep their order and the disk prefix stays untouched.
+def sync_messages(log, scanned):
     seen = [e["at"] for e in log.events if e["type"] == "message"]
-    if log.seeded:  # what came while it was offline, after everything it has
-        missing = [h for h in missing if not seen or h["at"] > max(seen)]
-    else:  # what came before it started — anything newer is still to be seen live
-        missing = [h for h in missing if not seen or h["at"] < min(seen)]
-    if missing:
+    cutoff = log.synced_at if log.seeded and log.synced_at is not None else max(seen) if log.seeded and seen else None
+    found, replies, apart = [], {}, set()
+    for m in reversed(scanned):
+        if j.no_context(m) or (m.reference and m.reference.message_id in apart):
+            apart.add(m.id)
+            continue
+        if m.author.id == j.bot.user.id:
+            if m.reference and m.content and m.content not in j.NO_MONEY:
+                replies[m.reference.message_id] = m
+            continue
+        if str(m.id) in log.ids:
+            continue
+        if log.seeded and cutoff and m.created_at <= cutoff:
+            continue
+        if not log.seeded and seen and m.created_at >= min(seen):
+            continue
+        to_bot = j.should_respond(m)
+        if text := j.message_text(m) or ("hello" if to_bot else ""):
+            found.append((m, text, to_bot))
+    if found:
         seed = Log(log.channel, log.space, log.channel_id, next_n=log.next_n)
-        for h in missing:
-            e = seed.message(h["name"], h["content"], h["at"], to_bot=h.get("to_bot", False),
-                             discord_id=h["id"])
-            if "reply" in h:
-                seed.add("rocky", text=h["reply"], calls=[], id=h.get("reply_id"), at=h.get("reply_at") or h["at"])
-                if h.get("reply_id"):
-                    seed.ids[str(h["reply_id"])] = "you"
-            elif "reaction" in h:
+        for m, text, to_bot in found:
+            e = seed.message(m.author.display_name, text, m.created_at, to_bot=to_bot, uid=m.author.id,
+                             discord_id=m.id, users=j.mentioned_users(m), roles=[r.name for r in m.role_mentions])
+            if r := replies.get(m.id):
+                rusers = j.mentioned_users(r)
+                seed.add("rocky", text=j.message_text(r), calls=[], id=r.id, at=r.created_at,
+                         **({"users": rusers} if rusers else {}))
+                seed.ids[str(r.id)] = "you"
+            elif to_bot and (rx := next((r for r in m.reactions if r.me), None)):
                 call = f"seed_{e['n']}"
                 seed.add("rocky", text="", calls=[{"id": call, "name": "react",
-                                                   "arguments": json.dumps({"emoji": h["reaction"], "message": e["n"]},
+                                                   "arguments": json.dumps({"emoji": j.emoji_text(rx.emoji), "message": e["n"]},
                                                                          ensure_ascii=False)}],
-                         at=h["at"])
-                seed.add("result", id=call, content="Reacted.", at=h["at"])
+                         at=m.created_at)
+                seed.add("result", id=call, content="Reacted.", at=m.created_at)
         log.next_n = seed.next_n
         log.ids |= seed.ids
-        log.events[:] = log.events + seed.events if log.seeded else seed.events + log.events
+        if log.seeded:
+            pos = next((i for i, e in enumerate(log.events) if cutoff and e.get("at") and e["at"] > cutoff), len(log.events))
+            log.events[pos:pos] = seed.events
+        else:
+            log.events[:0] = seed.events
     if not log.seeded:
         log.seeded = True
         log.reorganise()
+    log.synced_at = None
     changed(log)
 
 # The person being answered, tagged at the start of Rocky's message: it's a reply to them already

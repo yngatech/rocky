@@ -39,8 +39,7 @@ STATUS_CHANNEL = int(os.environ.get("STATUS_CHANNEL_ID") or 0)  # where each new
 TIMEZONE = ZoneInfo(os.environ.get("TIMEZONE") or "UTC")  # the clock an LLM's transcript shows times on (IANA name)
 VIEWER_PORT = int(os.environ.get("ROCKY_VIEWER_PORT") or 0)  # the page of Rocky's logs, on 127.0.0.1 — unset for none
 
-HISTORY_SCAN = 400              # recent messages read to rebuild a channel's history after a restart
-TO_BOT_KEPT = 7                 # messages to the bot kept in a channel's history past HISTORY_SCAN
+HISTORY_SCAN = 400              # recent messages read to catch up a channel's log after a restart
 FILL_SCAN = 3000                # the most messages read back to fill a channel's new Rocky log (rocky_harness.FILL)
 CATCH_UP_WINDOW = 30            # minutes — on startup, answer each channel's latest message to the bot from this long ago that it missed
 EDIT_WAKES = 5                  # minutes — an edit that makes a message this recent one to the bot wakes it (on_raw_message_edit)
@@ -69,24 +68,31 @@ def write_trace(t):
     except OSError as e:
         log.warning(f"Writing {LOG_DIR} failed: {e}")
 
-# History: recent messages per channel, oldest first. "to_bot" marks the ones that mentioned the bot.
-channel_history: dict[int, list[dict]] = defaultdict(list)
-dm_channels: set[int] = set()  # channels in channel_history that are DMs, kept out of the status
+def read_json(path, default=None):
+    try:
+        return json.loads(path.read_text())
+    except FileNotFoundError:
+        return default
+    except Exception as e:
+        log.warning(f"Loading {path.name} failed: {e}")
+        return default
 
-# What a channel's history keeps: all a rebuild reads, so Rocky's log gets everything it missed while the bot was
-# offline, and the last TO_BOT_KEPT messages to the bot from further back, so Rocky can still ping who sent them
-def kept(entries):
-    keep = {id(e) for e in [e for e in entries if e.get("to_bot", True)][-TO_BOT_KEPT:] + entries[-HISTORY_SCAN:]}
-    return [e for e in entries if id(e) in keep]
+def write_json(path, data, **kwargs):
+    try:
+        path.parent.mkdir(exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, **kwargs) + "\n")
+        tmp.replace(path)
+    except OSError as e:
+        log.warning(f"Writing {path.name} failed: {e}")
 
-def add_history(ch_id, entry):
-    history = channel_history[ch_id]
-    # a message edited to the bot, already there as chatter, is answered as it is now, where it was
-    if (i := next((i for i, e in enumerate(history) if e.get("id") == entry["id"]), None)) is not None:
-        history[i] = entry
-        return entry
-    channel_history[ch_id] = kept(history + [entry])
-    return entry
+# Recent public messages per channel, for statuses only (Rocky's channel logs live in rocky_harness)
+recent_public: dict[int, list[dict]] = defaultdict(list)
+
+def remember_public(ch_id, m):
+    if STATUS_CHAT and m.author.id != bot.user.id and (text := message_text(m)):
+        recent_public[ch_id] = [*recent_public[ch_id], {"id": m.id, "name": m.author.display_name,
+                                                        "content": text, "at": m.created_at}][-STATUS_CHAT:]
 
 # An emoji as the bot sees it: unicode as itself, the server's own by :name:
 def emoji_text(e):
@@ -138,16 +144,9 @@ def record_api_request(purpose, status, response=None, cost=None):
             "stop_reason": response and response.stop_reason, "id": response and response.id})
 
 
-# Why a logged request stopped, if not by finishing: a refusal, running out of tokens. Calls from before (through
-# OpenRouter) have its finish_reason, and the provider's own as native_finish_reason.
-REFUSALS = {"refusal", "content_filter"}
-FINISHED = {None, "stop", "tool_calls"}
-
+# Why a logged request stopped, if not by finishing: a refusal or running out of tokens.
 def stopped_early(call):
-    if "stop_reason" in call:
-        return call["stop_reason"] if call["stop_reason"] in ("refusal", "max_tokens") else None
-    if call.get("finish_reason") not in FINISHED or call.get("native_finish_reason") in REFUSALS:
-        return call.get("native_finish_reason") or call["finish_reason"]
+    return call.get("stop_reason") if call.get("stop_reason") in ("refusal", "max_tokens") else None
 
 
 # Whether a request was refused for want of money, so retrying won't help: 402 billing_error; a 429 for the usage
@@ -165,10 +164,9 @@ def out_of_credit(e):
 # How statuses start, taken in turn: each is the rest of a diary entry
 STATUS_STARTS = ["I feel", "I'm thinking about", "I wonder"]
 
-# The last STATUS_CHAT messages people sent in the channel that heard from someone most recently, one per line
+# The last STATUS_CHAT messages people sent in the public channel that heard from someone most recently, one per line
 def recent_chat():
-    # the status is public: not DMs or !nocontext threads
-    active = [h for ch, h in channel_history.items() if h and ch not in dm_channels and not rh.memoryless(ch)]
+    active = [h for ch, h in recent_public.items() if h and not rh.memoryless(ch)]
     if not STATUS_CHAT or not active:
         return ""
     h = max(active, key=lambda h: h[-1]["at"])[-STATUS_CHAT:]
@@ -198,36 +196,7 @@ ROCKY_LINES = read_lines(ROCKY_LINES_PATH)
 ROCKY_BODY = read_lines(ROCKY_BODY_PATH, "\n\n")
 log.info(f"Loaded {len(ROCKY_LINES)} Rocky lines, {len(ROCKY_BODY)} passages on his body")
 
-# Each rule answers something the first tries got wrong: "What is scone, question?" in a third of replies (he was
-# learning English in the book), ", question?" on everything, replies to everyone in the chat at once
-# His story: with none, told only to leave space out unless someone brought it up, he said Astrophage isn't fuel,
-# read "what happened to the Blip-A" as the bar's lager and wouldn't say where his ship was. Given the facts and
-# told to answer when asked, he was right in 18 of 18 story questions on a fresh chat, and on the live log in all
-# but 2 of 80 that got words, though often putting Grace on his ship (the rest only a 🤔, as many questions there
-# do). Asked about dinner, films or work, he brought up his old life in 2 of 27, where before it was 4 of 18.
-# Statuses, from this prompt too, didn't lean to it: with no chat in view 5 of 24 mentioned Grace, Adrian or a ship,
-# where before 4 of 24 missed Adrian; with a chat, none of 12 either way; no plot facts.
-# What he is: with only the body passages, he reasoned from "no face" to no mouth, said Eridians count in fives,
-# and said he could see a sunset someone described — none of 3 right on each, fresh and live. Given these facts, 3 of
-# 3 right on each, fresh and live, but on the live log the sunset (2 of 3). That log held his own wrong answers, and
-# on it he still hedged on whether Astrophage is fuel in 2 of 3; told that where he'd said otherwise he was wrong, he
-# hedged in none of 3, and got the sunset right in 3 of 3. Statuses mentioned his body in 2 of 16 before, none of 16
-# after.
-# Both blocks were then checked against the novel's text. Before, he guessed his crew's size, his years alone, Erid's
-# gravity and Eridian relativity; with the book's figures he was right in every reply that had words, fresh and live,
-# and stopped putting Grace on the Blip-A on a fresh chat. Friends know the film better, so where it differs he
-# doesn't take the book's side: his age stays his example line's, and told only that they met in the tunnel, he said
-# Grace never boarded the Blip-A (he does in the film) in 5 of 5; told he doesn't say, none of 6 did. Told Eridians
-# have no computers, he posted his planning as the reply to about a quarter of short factual questions on a fresh
-# chat (about a tenth without it), so that one is left out.
-# Answering only what's asked: told to answer "in a line or two", narrow questions on these (14, twice each) got the
-# facts beside the answer too, often the events around it in order, in 8 of 28 on a fresh chat (4 events) and 12 of 28
-# on the live log (6). Told so in the story's own bullet, the live log hardly moved (11 and 12 of 28). In a bullet
-# after both blocks: 3 to 6 of 28 fresh (1 to 3 events), and live 8 and 9 of 28; with the <update> its commit sent, 3
-# and 5 of 28 live, none of them events. Narrow replies went from about 17 words to 13. Told "the rest stays unsaid",
-# he said he'd say no more in 4 of 56 live replies; told to leave it without saying so, 1 of 84. Asked for more (how
-# he met Grace, his crew, his story), he still told it; asked about dinner, films or the rain, his own film came up as
-# often.
+# Rocky's persona, backstory, and voice rules.
 ROCKY = """You are {bot}, a bot in a Discord server of friends. You talk like Rocky, the Eridian engineer from Project Hail Mary, who you're named after.
 
 How {bot} talks:
@@ -397,14 +366,7 @@ def apply_setting(key, value):
         globals()[key] = value
 
 def load_settings():
-    try:
-        saved = json.loads(SETTINGS_PATH.read_text())
-    except FileNotFoundError:
-        return
-    except Exception as e:
-        log.warning(f"Loading {SETTINGS_PATH.name} failed: {e}")
-        return
-    for key, value in saved.items():
+    for key, value in (read_json(SETTINGS_PATH) or {}).items():
         if key in SETTING_RANGES and setting_allowed(key, value):
             saved_settings[key] = value
             apply_setting(key, value)
@@ -415,12 +377,7 @@ def load_settings():
 def save_setting(key, value):
     apply_setting(key, value)
     saved_settings[key] = value
-    try:
-        tmp = SETTINGS_PATH.with_suffix(".tmp")
-        tmp.write_text(json.dumps(saved_settings) + "\n")
-        tmp.replace(SETTINGS_PATH)
-    except OSError as e:
-        log.warning(f"Writing {SETTINGS_PATH.name} failed: {e}")
+    write_json(SETTINGS_PATH, saved_settings)
 
 load_settings()
 
@@ -576,9 +533,7 @@ def attachment_tag(a):
 # "@rocky !nocontext ..." opens a thread on the message, answered there with no history in view and none of Rocky's
 # memories (open_thread). Taken out of the text, so the bot never sees it, in the message or, later, in the history.
 NO_CONTEXT = re.compile(r"(?<!\S)!nocontext(?!\S)[ \t]*", re.IGNORECASE)
-# The link back that the bot's replies in side conversations (before threads) ended with is UI, never model context.
-SIDE_LINK = re.compile(r" \[↳(?: thread)?\]\(https://discord\.com/channels/(?:@me|\d+)/\d+/\d+\)$")
-# So are the lines under Rocky's messages saying what it did (action_lines)
+# The lines under Rocky's messages saying what it did (action_lines) are UI, never model context.
 ACTION_LINES = re.compile(r"^-# (?:🍺 (?:ordered|couldn't order|checked the bar)|👀 (?:looked at|couldn't see)|📝 made a note"
                           r"|📖 (?:checked|couldn't check) the book|🧠 remembered:|🗑️ forgot:)(?: .*)?$\n?", re.MULTILINE)
 
@@ -590,7 +545,7 @@ def no_context(m):  # not in a !nocontext thread, which it carries on
 def message_text(m):
     text = m.clean_content
     if m.author.id == bot.user.id:
-        text = ACTION_LINES.sub("", SIDE_LINK.sub("", text)).strip()
+        text = ACTION_LINES.sub("", text).strip()
     if should_respond(m):
         text = NO_CONTEXT.sub("", text)
     only = len(LINK.findall(text)) == 1
@@ -623,39 +578,16 @@ def should_respond(m):
             return True
     return False  # replying with the author ping off doesn't ask the bot to respond
 
-# channel_history is in memory, so rebuild it from Discord the first time a channel talks to the bot after a restart
-history_loaded: dict[int, asyncio.Task] = {}
-
-# m as a history entry, or None for messages that never go in one (the bot itself, and empty ones)
-def history_entry(m):
-    if m.author.id == bot.user.id:
-        return None
-    to_bot = should_respond(m)
-    content = message_text(m) or ("hello" if to_bot else "")
-    if not content:
-        return None
-    entry = {"name": m.author.display_name, "content": content,
-             "at": m.created_at, "id": m.id, "to_bot": to_bot,
-             "users": message_users(m), "roles": [r.name for r in m.role_mentions]}
-    if to_bot and (r := next((r for r in m.reactions if r.me), None)):
-        entry["reaction"] = emoji_text(r.emoji)
-    return entry
-
-
-# IDs stay beside the readable transcript. Discord has already resolved these
-# users, so no server-wide member search or extra network request is needed.
-def message_users(m, author_name=None):
-    # mentions can also contain the author of a pinged reply, whose name isn't written in the transcript.
+# Users explicitly @mentioned in m's text (not the author of a pinged reply, whose name isn't written).
+def mentioned_users(m):
     written = set(m.raw_mentions)
-    users = {str(u.id): u.display_name for u in m.mentions if u.id in written}
-    users[str(m.author.id)] = m.author.display_name if author_name is None else author_name
-    return users
+    return {str(u.id): u.display_name for u in m.mentions if u.id in written}
 
 
-# Only names in this writer's context are eligible. Keep ambiguous and unknown names too, so a longer unresolved
+# Only names in Rocky's context are eligible. Keep ambiguous and unknown names too, so a longer unresolved
 # name cannot fall back to a shorter one ("@Moss Fern" must not ping "Moss").
-def mention_targets(entries, bot_name, reactors=False):
-    people, labels = defaultdict(set), {}
+def mention_targets(events, bot_name):
+    people, labels, reactors = defaultdict(set), {}, {}
 
     def add(uid, name):
         if not name or any(c in name for c in "\r\n"):
@@ -664,20 +596,32 @@ def mention_targets(entries, bot_name, reactors=False):
         labels.setdefault(key, name)
         people[key].add(int(uid) if uid is not None else None)
 
-    add(None, bot_name)
-    add(None, "everyone")
-    add(None, "here")
-    for e in entries:
-        for source in (e.get("users", {}), e.get("reply_users", {})):
-            for uid, name in source.items():
+    for name in (bot_name, "everyone", "here"):
+        add(None, name)
+    for e in events:
+        if e["type"] == "message":
+            if e.get("uid") is not None:
+                add(e["uid"], e.get("author"))
+            for uid, name in e.get("users", {}).items():
                 add(uid, name)
-        for name in e.get("roles", []):
-            add(None, name)
-        if reactors:
-            for field in ("reactors", "reply_reactors"):
-                for users in e.get(field, {}).values():
-                    for uid, name in users.items():
-                        add(uid, name)
+            for name in e.get("roles", []):
+                add(None, name)
+        elif e["type"] == "edit":
+            for uid, name in e.get("users", {}).items():
+                add(uid, name)
+            for name in e.get("roles", []):
+                add(None, name)
+        elif e["type"] == "rocky":
+            for uid, name in e.get("users", {}).items():
+                add(uid, name)
+        elif e["type"] == "reaction" and e.get("uid") is not None:
+            key = (e.get("on"), e.get("emoji"), e["uid"])
+            if e.get("removed"):
+                reactors.pop(key, None)
+            else:
+                reactors[key] = e.get("author")
+    for (_, _, uid), name in reactors.items():
+        add(uid, name)
     return {labels[key]: next(iter(ids)) if len(ids) == 1 and bot.user.id not in ids else None
             for key, ids in people.items()}
 
@@ -705,150 +649,58 @@ def resolve_mentions(text, targets):
                                          users=[discord.Object(id=uid) for uid in sorted(allowed)])
 
 
-# People's reactions to a message of the bot's, emoji to count — not the bot's own
-def reactions_to(m):
-    return {emoji_text(r.emoji): n for r in m.reactions if (n := r.count - r.me)}
+# Server nickname lookups for reactors, by (guild id, user id), so reaction removals don't re-fetch each time.
+reactor_names: dict[tuple[int, int], str | None] = {}
 
-
-# Server nickname lookups for reactors, by (guild id, user id). The lookup itself is kept, so a history rebuild
-# loading every reply's reactions at once asks Discord about each person once. A live reaction refreshes it.
-reactor_names = {}
-
-async def member_name(guild, user_id):
-    try:
-        return (guild.get_member(user_id) or await guild.fetch_member(user_id)).display_name
-    except discord.HTTPException:
-        return None  # left the server — their own name will do
-
-# A reactor's name as the server shows it, like the mentions elsewhere in the transcript. Without the members
-# intent Discord hands back plain users, whose display name is the global one, so the member is looked up.
 async def reactor_name(guild, user_id, user=None):
     if isinstance(user, discord.Member):
         reactor_names.pop((user.guild.id, user_id), None)
         return user.display_name
     if guild:
-        if (guild.id, user_id) not in reactor_names:
-            reactor_names[guild.id, user_id] = asyncio.ensure_future(member_name(guild, user_id))
-        if name := await reactor_names[guild.id, user_id]:
-            return name
+        key = (guild.id, user_id)
+        if key not in reactor_names:
+            try:
+                m = guild.get_member(user_id) or await guild.fetch_member(user_id)
+                reactor_names[key] = m.display_name
+            except discord.HTTPException:
+                reactor_names[key] = None
+        if reactor_names[key]:
+            return reactor_names[key]
     try:
         user = user or bot.get_user(user_id) or await bot.fetch_user(user_id)
     except discord.HTTPException:
         return None
     return user.display_name
 
-# Who reacted to each of the bot's replies, by message id: {"counts": {emoji: n}, "reactors": {emoji: {user id: name}}}.
-# Asking Discord for every reply's reactors made rebuilding a busy channel's history take 25s (rate limits), and the
-# reply waited for it. Kept in REACTORS_PATH (gitignored) and up to date with live reactions, so a rebuild only asks
-# about an emoji whose count has changed since — someone swapping for someone else while the bot was offline goes unseen.
-REACTORS_PATH = Path(__file__).parent / "reactors.json"
-REACTORS_KEPT = 2000  # replies, the latest
-reactor_cache: dict[str, dict] = {}
-reactors_save = None  # the pending write, a moment after the last change, so a rebuild writes once
 
-def load_reactors():
-    try:
-        return json.loads(REACTORS_PATH.read_text())
-    except FileNotFoundError:
-        return {}
-    except Exception as e:  # unreadable — ask Discord again
-        log.warning(f"Loading {REACTORS_PATH.name} failed: {e}")
-        return {}
+# Each channel's Rocky log is synced once after startup: a new log is filled up to rocky_harness.FILL (FILL_SCAN
+# messages at most), and an existing log catches up messages sent while the bot was offline (HISTORY_SCAN at most).
+synced_channels: dict[int, asyncio.Task] = {}
 
-def save_reactors():
-    global reactors_save
-    reactors_save = None
-    try:
-        tmp = REACTORS_PATH.with_suffix(".tmp")
-        tmp.write_text(json.dumps(reactor_cache, ensure_ascii=False) + "\n")
-        tmp.replace(REACTORS_PATH)
-    except OSError as e:
-        log.warning(f"Writing {REACTORS_PATH.name} failed: {e}")
-
-def remember_reactors(message_id, counts, reactors):
-    global reactors_save
-    reactor_cache.pop(str(message_id), None)  # to the end: the latest
-    if counts:
-        reactor_cache[str(message_id)] = {"counts": dict(counts), "reactors": copy.deepcopy(reactors or {})}
-    while len(reactor_cache) > REACTORS_KEPT:
-        del reactor_cache[next(iter(reactor_cache))]
-    if reactors_save is None:
-        reactors_save = asyncio.get_running_loop().call_later(2, save_reactors)
-
-reactor_cache.update(load_reactors())
-
-# Loading history needs Discord's reaction-user endpoint — for an emoji whose count changed since reactor_cache;
-# live events maintain the same map by user ID. Keep counts even when Discord cannot return users, so the feedback
-# is still visible.
-async def attach_reactions(entry, m, prefix="reply_"):
-    counts = reactions_to(m)
-    if not counts:
+async def sync_channel(chat, channel, before=None):
+    if not chat.keep:
         return
-    entry[prefix + "reactions"] = counts
-    reactors = entry[prefix + "reactors"] = {}
-    guild = getattr(m, "guild", None)
-    saved = reactor_cache.get(str(m.id), {})
-    failed = False
+    if channel.id not in synced_channels:
+        synced_channels[channel.id] = asyncio.create_task(_sync_channel(chat, channel, before))
+    await synced_channels[channel.id]
 
-    async def load(r):
-        nonlocal failed
-        e = emoji_text(r.emoji)
-        if saved.get("counts", {}).get(e) == counts[e] and e in saved.get("reactors", {}):
-            reactors[e] = dict(saved["reactors"][e])
-            return
-        users = reactors[e] = {}
-        try:
-            async for user in r.users():
-                if user.id != bot.user.id:
-                    users[str(user.id)] = await reactor_name(guild, user.id, user)
-        except discord.HTTPException:
-            failed = True
-            log.warning("Could not load reaction users for message %s", m.id)
-
-    await asyncio.gather(*(load(r) for r in m.reactions if emoji_text(r.emoji) in counts))
-    if not failed and (saved.get("counts") != counts or saved.get("reactors") != reactors):
-        remember_reactors(m.id, counts, reactors)
-
-# Messages read from Discord, newest first, as history entries, oldest first, each with the bot's reply to it, which goes
-# back under it. Not !nocontext messages, which have their own threads, or replies under one from before threads —
-# a side conversation, then, and kept apart. known: messages to leave out.
-def history_entries(scanned, known=()):
-    found, replies, apart = [], {}, set()
-    for m in reversed(scanned):
-        if no_context(m) or (m.reference and m.reference.message_id in apart):
-            apart.add(m.id)
-            continue
-        if m.author.id == bot.user.id and m.reference and m.content and m.content not in NO_MONEY:
-            replies[m.reference.message_id] = m  # the bot's reply, to go back under the message it answered
-        elif m.id not in known and (entry := history_entry(m)):
-            found.append(entry)
-    for entry in found:
-        if r := replies.get(entry["id"]):
-            entry["reply"], entry["reply_id"], entry["reply_at"] = message_text(r), r.id, r.created_at
-            entry["reply_users"] = message_users(r)
-    return [(entry, replies.get(entry["id"])) for entry in found]
-
-# A message or slash command can be first after startup. Both have a Discord id to read back from.
-async def ensure_history(first):
-    ch = first.channel.id
-    if ch not in history_loaded:
-        history_loaded[ch] = asyncio.create_task(load_history(first))
-    await history_loaded[ch]
-
-async def load_history(first):
-    ch = first.channel.id
-    known = {e["id"] for e in channel_history[ch]}  # chatter already recorded live since startup
-    scanned = []
+async def _sync_channel(chat, channel, before=None):
+    cutoff = chat.synced_at if chat.seeded else None
+    room, scanned = rh.fill_chars(), []
     try:
-        async for m in first.channel.history(limit=HISTORY_SCAN, before=first):
+        async for m in channel.history(limit=HISTORY_SCAN if chat.seeded else FILL_SCAN, before=before):
+            if cutoff and m.created_at <= cutoff:
+                break
+            if str(m.id) in chat.ids:
+                continue
             scanned.append(m)
-    except Exception as e:  # no Read Message History permission — start empty, like before
-        log.warning(f"Loading history for {ch} failed: {e}")
-    found = history_entries(scanned, known)
-    # all at once: someone is waiting on the reply this history is for
-    await asyncio.gather(*(attach_reactions(entry, r) for entry, r in found if r))
-    channel_history[ch] = kept(sorted(channel_history[ch] + [entry for entry, _ in found], key=lambda e: e["at"]))
-    log.info(f"Loaded {len(channel_history[ch])} history entries for {ch}")
+            if not chat.seeded:
+                room -= len(message_text(m)) + rh.EVENT_CHARS
+                if room <= 0:
+                    break
+    except Exception as e:
+        log.warning(f"Reading history for {channel.id} failed: {e}")
+    rh.sync_messages(chat, scanned)
 
 @bot.event
 async def on_ready():
@@ -892,26 +744,19 @@ heard = False        # whether someone has spoken since then
 
 def load_status():
     global status, status_turn, status_at, tried_at, recent_statuses
+    if not (saved := read_json(STATUS_PATH)):
+        return
     try:
-        saved = json.loads(STATUS_PATH.read_text())
         status = discord.CustomActivity(name=saved["status"])
         recent_statuses = saved.get("recent", [saved["status"]])
         status_turn, status_at = saved["turn"] + 1, datetime.fromisoformat(saved["at"])
         tried_at = status_at
         log.info(f"[STATUS] kept from {saved['at']}: {saved['status']}")
-    except FileNotFoundError:
-        pass
-    except Exception as e:  # unreadable — make a new one
+    except Exception as e:
         log.warning(f"Loading {STATUS_PATH.name} failed: {e}")
 
 def save_status(mood, turn, at):
-    try:
-        tmp = STATUS_PATH.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"status": mood, "turn": turn, "at": at, "recent": recent_statuses},
-                                  ensure_ascii=False) + "\n")
-        tmp.replace(STATUS_PATH)
-    except OSError as e:
-        log.warning(f"Writing {STATUS_PATH.name} failed: {e}")
+    write_json(STATUS_PATH, {"status": mood, "turn": turn, "at": at, "recent": recent_statuses})
 
 if STATUS_EVERY:
     load_status()
@@ -1036,20 +881,16 @@ async def on_message(m):
     global heard
     if m.guild is None and m.author.id not in DM_USERS:
         return  # a DM from anyone else, or the bot's own — not even kept as history
-    if m.guild and not m.author.bot:  # not the bot's own posts, or each status would earn the next
-        heard = True
-    # Rocky's log of the channel, once it has one, takes everything said in it, but not a !nocontext message, which
-    # starts a thread of its own
+    if m.guild and not rh.no_memories(m.channel) and not no_context(m):
+        if not m.author.bot:  # not the bot's own posts, or each status would earn the next
+            heard = True
+        remember_public(m.channel.id, m)
+    # Rocky's log of the channel, once it has one, takes everything said in it (except !nocontext, which opens its own
+    # thread). Observing immediately preserves ordering and delete tracking while a post-restart sync runs.
     if rh.has_log(m.channel.id) and not no_context(m):
         rh.observe(m)
-    if not should_respond(m):
-        # Not for the bot, but part of the conversation it might be asked about
-        if entry := history_entry(m):
-            add_history(m.channel.id, entry)
-        return
-    if stopping.is_set():
-        return
-    await respond(m)
+    if should_respond(m) and not stopping.is_set():
+        await respond(m)
 
 
 # A deleted message is marked in Rocky's log, and blanked there later (rocky_harness.tidy)
@@ -1062,18 +903,12 @@ async def on_raw_bulk_message_delete(p):
     for i in p.message_ids:
         rh.deleted(p.channel_id, i)
 
-# An edit that makes a message to the bot — its name added to a question it missed — wakes it, as if the message had
-# been sent that way: only when the edit is what does it, and only within EDIT_WAKES minutes of the message. Discord
-# often adds a link's embed just after the message arrives, as an edit, and people fix typos: a message that was to
-# the bot already had its turn. A reply out of nowhere to an old message would be wrong, so that's only recorded.
-# What it was: discord.py's copy, if it has one, and what the channel's history and Rocky's log have of it — the log
-# outlasts a restart, and a history rebuilt from Discord has the bot's reply under it.
+# An edit that makes a message to the bot wakes it, as if sent that way: only within EDIT_WAKES minutes, and only if
+# it wasn't already to the bot (checked via discord.py's cache and Rocky's persistent log).
 def edit_wakes(before, m):
     if not should_respond(m) or rh.clock() - m.created_at > timedelta(minutes=EDIT_WAKES):
         return False
-    entry = next((e for e in channel_history.get(m.channel.id, []) if e.get("id") == m.id), None)
-    was = [x for x in (before and should_respond(before), rh.had(m),
-                       entry and (entry.get("to_bot") or "reply" in entry or "reaction" in entry)) if x is not None]
+    was = [x for x in (before and should_respond(before), rh.had(m)) if x is not None]
     return bool(was) and not any(was)  # and if nothing knows what it was, it doesn't wake
 
 # The raw event: discord.py only calls on_message_edit for a message in its cache, not one sent before a restart
@@ -1082,14 +917,11 @@ async def on_raw_message_edit(p):
     after = p.message
     wakes = edit_wakes(p.cached_message, after)
     rh.edited(after, to_bot=wakes)
-    # a !nocontext message's is in its thread's, and only there: an edit can make one of chatter
-    entry = next((e for e in ([] if no_context(after) else channel_history.get(after.channel.id, []))
-                  + channel_history.get(after.id, [])
-                  if e.get("id") == after.id), None)
-    if entry and (content := message_text(after)):
-        entry["content"] = content
-        entry["users"] = message_users(after, author_name=entry["name"])
-        entry["roles"] = [r.name for r in after.role_mentions]
+    if recent := recent_public.get(after.channel.id):
+        if no_context(after):
+            recent_public[after.channel.id] = [e for e in recent if e["id"] != after.id]
+        elif (e := next((e for e in recent if e["id"] == after.id), None)) and (content := message_text(after)):
+            e["content"] = content
     if wakes and not stopping.is_set():
         await respond(after)
 
@@ -1127,9 +959,7 @@ def answer_privately(interaction):
     return send
 
 # Context: the request behind one of the bot's answers, a block for each of its messages as it was sent, from the
-# trace. For Rocky's turn, its last request and what it answered; for a status, what it was asked. An answer logged
-# without one (out of credit, say) has none to show. Traces from before had the log as text (transcript), shown as it is.
-CONTEXT_LIMIT = 2000      # an old trace's transcript, past Discord's message length, goes as a file
+# trace. For Rocky's turn, its last request and what it answered; for a status, what it was asked.
 DESCRIPTION_LIMIT = 4096  # Discord's, for an embed's description
 CONTEXT_KEPT = 40         # the messages its trace keeps, the turn's and those just before it, for Context's file
 CUT_MARK = 50             # room kept for the line that says a block's middle is cut
@@ -1266,8 +1096,7 @@ def context_description(c):
 # The Context action's answer for `target`, through send(content=None, embed=None, files=None)
 async def explain_context(channel_id, guild, target, send):
     t = await asyncio.to_thread(find_trace, channel_id, target,
-                                lambda t: (t.get("reply") or t.get("reaction") or t.get("status"))
-                                and (t.get("context") or t.get("transcript")))
+                                lambda t: (t.get("reply") or t.get("reaction") or t.get("status")) and t.get("context"))
     if t is None:
         await send("Nothing logged for that")
         return
@@ -1321,17 +1150,9 @@ def money(cost):
 # time rather than cached as a link.
 def context_response(t, bot_name):
     tokens, window, cached = t.get("llm_prompt_tokens"), t.get("llm_window"), t.get("llm_cached_tokens")
-    files = []
-    if c := t.get("context"):
-        description, whole = context_description(c)
-        if not whole:
-            files.append(("context.txt", context_text(c).encode()))
-    # without <memories>, which it had when the log was short
-    elif len(text := re.sub(r"^<memories>\n.*?\n</memories>\n?", "", t["transcript"], flags=re.S)) <= CONTEXT_LIMIT:
-        description = f"```\n{unfence(text)}\n```"
-    else:
-        description = None
-        files.append(("context.txt", text.encode()))
+    c = t["context"]
+    description, whole = context_description(c)
+    files = [] if whole else [("context.txt", context_text(c).encode())]
     embed = discord.Embed(title=f"What {bot_name} was sent", description=description, color=EXPLANATION_COLOR)
     embed.add_field(name="Model", value=model_label(t))
     if (count := t.get("llm_messages")) is not None:
@@ -1394,27 +1215,21 @@ def diagnostics_response(t):
     if (seconds := t.get("seconds")) is not None:
         embed.add_field(name="Total time", value=f"{seconds:.1f}s")
     embed.add_field(name="Total cost", value=money(t.get("cost")))
-    # Calls through OpenRouter, before Rocky called Anthropic directly, have its cost and the key's apart
-    routed = calls and any("is_byok" in c for c in calls)
     if calls:
         groups = {}
         for call in calls:
-            key = call["purpose"], call["model"], call.get("is_byok")
-            groups.setdefault(key, []).append(call)
-        for (purpose, model, byok), group in groups.items():
-            name = "Rocky" if model in (LLM_MODEL, "anthropic/claude-haiku-5.5") else model
-            billing = ((("Anthropic key" if model.startswith("anthropic/") else "provider key") if byok else "OpenRouter")
-                       if routed else "Anthropic")
-            costs = [c["cost"] if "cost" in c else None if c["router_cost"] is None or c["key_cost"] is None
-                     else c["router_cost"] + c["key_cost"] for c in group]
+            groups.setdefault((call["purpose"], call["model"]), []).append(call)
+        for (purpose, model), group in groups.items():
+            name = "Rocky" if model == LLM_MODEL else model
+            costs = [c.get("cost") for c in group]
             known = [cost for cost in costs if cost is not None]
             cost = sum(known) if known else None
             failures = sum(c["status"] != 200 for c in group)
-            detail = f"{name} · {len(group):,} request{'s' if len(group) != 1 else ''} · paid through {billing}"
+            detail = f"{name} · {plural(len(group), 'request')} · paid through Anthropic"
             price = money(cost) + (" reported" if known and len(known) != len(costs) else "")
             detail += f"\n**{price}** · `{model}`"
             if failures:
-                detail += f"\n{failures:,} failed attempt{'s' if failures != 1 else ''}; unreported costs unavailable"
+                detail += f"\n{plural(failures, 'failed attempt')}; unreported costs unavailable"
             stops = {}
             for c in group:
                 if reason := stopped_early(c):
@@ -1422,12 +1237,6 @@ def diagnostics_response(t):
             if stops:
                 detail += "\nStopped early: " + ", ".join(f"{r} ×{n}" if n > 1 else r for r, n in stops.items())
             embed.add_field(name=REQUEST_PURPOSES.get(purpose, purpose), value=detail, inline=False)
-        if retries := sum(c.get("attempt", 0) > 0 for c in calls):
-            embed.add_field(name="Retries", value=f"{retries:,} HTTP retries", inline=False)
-    if (cost := t.get("cost")) is not None and routed:
-        byok = t.get("byok_cost", 0)
-        embed.add_field(name="Billing", value=f"OpenRouter: {money(cost - byok)}\nProvider key: {money(byok)}",
-                        inline=False)
     cache = []
     cached = t.get("llm_cached_tokens")
     if (tokens := t.get("llm_prompt_tokens")) is not None:
@@ -1438,8 +1247,6 @@ def diagnostics_response(t):
         cache.append(f"{output:,} output tokens")
     if cache:
         embed.add_field(name="Final generation", value=" · ".join(cache), inline=False)
-    if routed:
-        embed.set_footer(text="Routed through OpenRouter. Provider keys are billed by their provider.")
     return embed
 
 
@@ -1612,12 +1419,6 @@ def action_lines(shown):
         lines.append(f"-# {line}")
     return lines
 
-async def sync_history(chat, where, entries):
-    if not chat.seeded:
-        entries = await earlier_history(where, entries) + entries
-    rh.sync(chat, entries)
-    return entries
-
 def record_turn(chat, turn, bot_name):
     # its last request and what it answered, before a jump can drop any of it
     sent = request_items(**rh.render(chat, bot_name, until=turn.events[-1] if turn.events else turn.woke))
@@ -1777,9 +1578,8 @@ async def nudge_command(interaction: discord.Interaction, prompt: str = ""):
     view = None
     try:
         channel = interaction.channel
-        await ensure_history(interaction)
         chat = rh.log_for(channel)
-        await sync_history(chat, channel, channel_history[channel.id])
+        await sync_channel(chat, channel, before=interaction)
         async with gen_lock:
             last = next((e for e in reversed(chat.events) if e["type"] == "message" and not e.get("deleted")), None)
             if not last:
@@ -1807,18 +1607,20 @@ async def nudge_command(interaction: discord.Interaction, prompt: str = ""):
 
 
 # Rocky takes its turn in the channel's log (rocky_harness) — its message, its reactions on any message
-# there, and what it remembers. entries: the channel's history, for what the log hasn't seen (the first time, and
-# after a restart). where: the channel it answers in, if not m's — the thread m opened; chat: the log, if not where's.
-async def rocky_turn(m, entry, bot_name, entries, where=None, chat=None):
+# there, and what it remembers. where: the channel it answers in, if not m's — the thread m opened; chat: the log, if not where's.
+async def rocky_turn(m, bot_name, where=None, chat=None):
     where = where or m.channel
     chat = chat or rh.log_for(where)
-    entries = await sync_history(chat, where, entries)
+    await sync_channel(chat, where, before=m)
     waking = rh.observe(m, chat)  # there already, unless it's one caught up on at startup
     if waking is None:  # nothing in it to answer: a bare !nocontext in a DM
         return
     async with gen_lock:  # no typing while it decides — it may only react (take_turn)
         turn = await rh.take_turn(chat, waking, bot_name, typing=where.typing)
     rh.changed(chat)  # saved whether or not it then posts: after a turn that only reacts, nothing else may change the log
+    # Snapshot mention targets from the events actually supplied to this turn (before jump() or messages arriving during it)
+    turn_start = next((i for i, e in enumerate(chat.events) if turn.events and e is turn.events[0]), len(chat.events))
+    targets = mention_targets(chat.events[:turn_start], bot_name)
     record_turn(chat, turn, bot_name)
     rh.jump(chat)
     vocab = emoji_vocabulary(m.guild)
@@ -1827,8 +1629,7 @@ async def rocky_turn(m, entry, bot_name, entries, where=None, chat=None):
         # where the message is: a thread's first is in the channel it was opened from
         cid = m.channel.id if target == m.id else chat.channel_of(n)
         channel = where if cid == where.id else m.channel if cid == m.channel.id else bot.get_partial_messageable(cid)
-        if await add_reaction(channel, target, emoji, vocab) and target == m.id:
-            entry["reaction"] = emoji
+        await add_reaction(channel, target, emoji, vocab)
     if turn.reactions:
         note(reaction=" ".join(e for _, e in turn.reactions))
         log.info(f"[REACT] {' '.join(e for _, e in turn.reactions)} (${trace.get()['cost']:.5f})")
@@ -1836,7 +1637,6 @@ async def rocky_turn(m, entry, bot_name, entries, where=None, chat=None):
         if has_credit is False and not turn.reactions:
             await answer_broke(m, where)
         return
-    targets = mention_targets([*entries, entry], bot_name, reactors=True)
     content, allowed = resolve_mentions(rh.unaddressed(turn.text, m.author.display_name), targets)
     note(reply=turn.text, sent=content)
     log.info(f"[OUT] {turn.text} (${trace.get()['cost']:.5f})")
@@ -1859,12 +1659,11 @@ async def rocky_turn(m, entry, bot_name, entries, where=None, chat=None):
     turn.spoke["id"] = sent.id
     if more:
         turn.spoke["more_ids"] = [x.id for x in more]
+    if rusers := {k: v for x in [sent, *more] for k, v in mentioned_users(x).items()}:
+        turn.spoke["users"] = rusers
     for x in [sent, *more]:
         chat.ids[str(x.id)] = "you"
     rh.changed(chat)
-    entry["reply"] = " ".join(message_text(x) for x in [sent, *more]).strip()
-    entry["reply_id"], entry["reply_at"] = sent.id, sent.created_at
-    entry["reply_users"] = {k: v for x in [sent, *more] for k, v in message_users(x).items()}
 
 # The answer to m: a Discord reply, or in the thread m opened, the next message there
 async def post_answer(m, where, content, allowed=None):
@@ -1905,43 +1704,18 @@ async def open_thread(m):
     rh.observe(m, rh.log_for(thread, memories=False))
     return thread
 
-# A new log starts with as much of the channel as rocky_harness.FILL of it holds: history from before entries (the
-# channel's, oldest first), read back until it's that big, or FILL_SCAN messages. Not people's reactions to the bot's
-# replies — a log only has what it sees from then on.
-async def earlier_history(channel, entries):
-    room = rh.fill_chars() - rh.entry_chars(entries)
-    first = min((e["id"] for e in entries if e.get("id")), default=None)
-    scanned = []
-    try:
-        async for m in channel.history(limit=FILL_SCAN, before=discord.Object(first) if first else None):
-            scanned.append(m)
-            room -= len(message_text(m)) + rh.EVENT_CHARS
-            if room <= 0:
-                break
-    except Exception as e:  # no Read Message History permission — the log starts with what there is
-        log.warning(f"Reading back {channel.id} for Rocky's log failed: {e}")
-    found = [entry for entry, _ in history_entries(scanned)]
-    log.info(f"[ROCKY] #{getattr(channel, 'name', channel.id)} log starts {len(found)} messages further back")
-    return found
-
 async def handle(m):
-    if m.guild is None:
-        dm_channels.add(m.channel.id)  # before its history loads, so a status made meanwhile can't show it
     # A !nocontext message is answered in its own thread, with no history — once in it, it's a channel like any other
     apart = no_context(m)
     if apart:
         thread = await open_thread(m)
         where = thread or m.channel
-        entry = history_entry(m)
         note(no_context=True)
         if thread:
-            channel_history[thread.id].append(entry)
             # answered in the thread, so it's its; an action on the message, in the channel, finds it too
             note(channel=thread.name, channel_id=thread.id, from_channel_id=m.channel.id)
     else:
         thread, where = None, m.channel
-        await ensure_history(m)
-        entry = add_history(m.channel.id, history_entry(m))
         if rh.no_memories(m.channel):
             note(no_context=True)
     # Server nickname, so Rocky goes by the name people call the bot by
@@ -1949,69 +1723,32 @@ async def handle(m):
     note(bot_name=bot_name)
     try:
         if has_credit is False:
+            if not apart and rh.has_log(m.channel.id):
+                rh.observe(m)
             await answer_broke(m, where)
         elif apart:
-            await rocky_turn(m, entry, bot_name, [], where, None if thread else rh.apart(thread_name(m), m.channel.id))
+            await rocky_turn(m, bot_name, where, None if thread else rh.apart(thread_name(m), m.channel.id))
         else:
-            await rocky_turn(m, entry, bot_name, channel_history[m.channel.id])
+            await rocky_turn(m, bot_name)
     except Exception as e:
         log.error(f"Error: {e}", exc_info=True)
         note(error=repr(e))
         try: await post_answer(m, where, "...")
         except Exception: pass
 
-# Keeps people's reactions to the bot's replies current in the history, so Rocky can ping who reacted
-async def on_reaction_change(p, change):
-    if p.user_id == bot.user.id:
-        return
-    if rh.logs_with(p.channel_id, p.message_id):  # anyone's reaction on anything in Rocky's logs, as it happens
+# Keeps people's reactions on anything in Rocky's logs current
+async def on_reaction_change(p, added):
+    if p.user_id != bot.user.id and rh.logs_with(p.channel_id, p.message_id):
         name = await reactor_name(bot.get_guild(p.guild_id) if p.guild_id else None, p.user_id, p.member)
-        rh.reacted(p.channel_id, p.message_id, emoji_text(p.emoji), name, change > 0)
-    entry = next((e for e in channel_history.get(p.channel_id, []) if e.get("reply_id") == p.message_id), None)
-    if entry is None:
-        return
-    counts = entry.setdefault("reply_reactions", {})
-    e = emoji_text(p.emoji)
-    users = entry.setdefault("reply_reactors", {}).setdefault(e, {})
-    uid = str(p.user_id)
-    counts[e] = counts.get(e, 0) + change
-    if change > 0:
-        users[uid] = None
-    else:
-        users.pop(uid, None)
-    if counts[e] <= 0:
-        del counts[e]
-        entry["reply_reactors"].pop(e, None)
-    if change > 0:
-        guild = bot.get_guild(p.guild_id) if p.guild_id else None
-        name = await reactor_name(guild, p.user_id, p.member)  # None if it can't be found — the count still shows
-        if uid in users:
-            users[uid] = name
-    remember_reactors(p.message_id, counts, entry.get("reply_reactors"))
+        rh.reacted(p.channel_id, p.message_id, emoji_text(p.emoji), name, added, uid=p.user_id)
 
 @bot.event
 async def on_raw_reaction_add(p):
-    await on_reaction_change(p, 1)
+    await on_reaction_change(p, True)
 
 @bot.event
 async def on_raw_reaction_remove(p):
-    await on_reaction_change(p, -1)
-
-@bot.event
-async def on_raw_reaction_clear(p):
-    for e in channel_history.get(p.channel_id, []):
-        if e.get("reply_id") == p.message_id:
-            e.pop("reply_reactions", None)
-            e.pop("reply_reactors", None)
-            remember_reactors(p.message_id, {}, {})
-
-@bot.event
-async def on_raw_reaction_clear_emoji(p):
-    for e in channel_history.get(p.channel_id, []):
-        if e.get("reply_id") == p.message_id:
-            e.get("reply_reactions", {}).pop(emoji_text(p.emoji), None)
-            e.get("reply_reactors", {}).pop(emoji_text(p.emoji), None)
-            remember_reactors(p.message_id, e.get("reply_reactions"), e.get("reply_reactors"))
+    await on_reaction_change(p, False)
 
 async def main():
     first_signal = None
@@ -2039,9 +1776,6 @@ async def main():
         for view in list(pending_drafts):
             view.finish()
         rh.flush()
-        if reactors_save is not None:
-            reactors_save.cancel()
-            save_reactors()
         log.info("[STOP] done")
 
 

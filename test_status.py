@@ -32,11 +32,13 @@ class StatusUpdateTests(unittest.IsolatedAsyncioTestCase):
                          (j, "post_status", self.posted), (j, "write_trace", self.written)])
 
     async def test_a_status_is_written_shown_posted_and_kept(self):
-        with claude(answer("Pasta, question?", uncached=2_000, cached=0, output=9)) as api:
+        with claude(answer('Testbot: "Pasta, question?"\n\nkettle: ok', uncached=2_000, cached=0, output=9)) as api:
             await j.update_status.coro()
         mood = "I feel pasta, question?"
         self.assertEqual(j.status.name, mood)
         self.assertEqual(api.call_count, 1)  # one request: nothing judges it
+        self.assertEqual(api.call_args.kwargs["thinking"], {"type": "disabled"})
+        self.assertNotIn("output_config", api.call_args.kwargs)
         self.saved.assert_called_once()
         self.assertEqual(self.saved.call_args.args[:2], (mood, 0))
         self.shown.assert_awaited_once()
@@ -45,8 +47,9 @@ class StatusUpdateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((t["status"], t["llm"], t["requests"]), (mood, "rocky", 1))
         self.assertAlmostEqual(t["cost"], (2_000 * .10 + 9 * .50) / 1e6)
         self.assertEqual([c["purpose"] for c in t["api_calls"]], ["status"])
-        self.assertIn("Speaker: dinner tonight", j.context_text(t["context"]))
-        self.assertNotIn("status_attempts", t)
+        ask = j.context_text(t["context"])
+        self.assertLess(ask.index(self.recent[0]), ask.index(self.recent[-1]))
+        self.assertLess(ask.index(self.recent[-1]), ask.index("Speaker: dinner tonight"))
         self.assertEqual(self.saved_recent, self.recent[1:] + [mood])  # the oldest makes room
         self.assertFalse(j.heard)
         self.assertEqual(j.status_turn, 1)

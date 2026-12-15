@@ -65,9 +65,9 @@ Rocky can ping people by writing `@` and their full display name (`@Pip Meadow, 
 
 Right-click (long-press on mobile) a reply, the message that woke Rocky, or a posted status and pick from **Apps** for answers only you see:
 
-- **Context**: the request the model was sent, a block for each message as it went: for Rocky's turn, the people's message that woke it, each of its messages with its tool calls' JSON, each tool's result and what it said; for a status, what it was asked and what it wrote. What came before is a line each: the system prompt by its length, `<memories>` by how many facts, and how many earlier messages, which are attached as `context.txt` with the turn. Neither the system prompt nor the memories are shown, nor what a note says, nor any thinking, only how many blocks there were. A block too long for Discord has its middle cut. Below are the model, message count, output tokens, input against the model's window, and the input cache: how much was read from it, written to it and neither. Turns logged before Context kept the request show the log as text.
-- **Stats**: the model, total recorded cost in USD (every logged request, priced from the tokens Anthropic reports with `PRICES` in `rocky_bot.py`; through OpenRouter, what it billed), and context usage of the final request. For a Rocky turn, also the warm-ups that kept its cache warm since the turn before (below), and what they cost.
-- **Diagnostics**: request counts and purposes, elapsed time, model IDs, billing, cache and output details, retries, and why an LLM request stopped early (a refusal is also logged as a warning with its category and message id, never what was said, and nothing of it is posted or kept).
+- **Context**: the request the model was sent, a block for each message as it went: for Rocky's turn, the people's message that woke it, each of its messages with its tool calls' JSON, each tool's result and what it said; for a status, what it was asked and what it wrote. What came before is a line each: the system prompt by its length, `<memories>` by how many facts, and how many earlier messages, which are attached as `context.txt` with the turn. Neither the system prompt nor the memories are shown, nor what a note says, nor any thinking, only how many blocks there were. A block too long for Discord has its middle cut. Below are the model, message count, output tokens, input against the model's window, and the input cache: how much was read from it, written to it and neither.
+- **Stats**: the model, total recorded cost in USD (every logged request, priced from the tokens Anthropic reports with `PRICES` in `rocky_bot.py`), and context usage of the final request. For a Rocky turn, also the warm-ups that kept its cache warm since the turn before (below), and what they cost.
+- **Diagnostics**: request counts and purposes, elapsed time, model IDs, billing, cache and output details, and why an LLM request stopped early (a refusal is also logged as a warning with its category and message id, never what was said, and nothing of it is posted or kept).
 
 These all read the last `LOG_DAYS` (7) of `logs/`, finding the message by its id, and make no model requests. Everyone who can use apps in a channel sees the actions; a server can limit them in **Server Settings → Integrations**. The bot registers them each time it starts, so an open Discord client may need reloading (Ctrl+R) the first time.
 
@@ -93,7 +93,7 @@ On short synthetic chats, a turn costs ~0.036¢ and takes ~4s to reply, with 86%
 
 Images and links are shown as tags: a link by its embed's title, or its site and path words until Discord adds the embed (`[gif: Azumanga Daioh Sakai: 100% Real, True, Based]`, `[link: <headline>]`), attachments and stickers as `[photo]`, `[video]`, `[sticker: name]`, and standalone embeds as `[embed: ...]`, cut to `EMBED_WORDS` (20) words. Rocky can `look` at the pictures.
 
-The bot keeps each channel's history in memory, for what Rocky's log missed. After a restart a channel's is rebuilt from its last `HISTORY_SCAN` (400) messages the first time someone talks to the bot there. Who reacted to the bot's replies is kept in `reactors.json` (gitignored), so Rocky can ping them and a rebuild only asks Discord about an emoji whose count has changed.
+After a restart, a channel's log catches up missed messages from its last `HISTORY_SCAN` (400) messages the first time someone talks to the bot there.
 
 ## Status
 
@@ -109,7 +109,7 @@ Set `STATUS_EVERY = 0`, or turn it off in `/settings`, to leave the status alone
 
 ## Logs
 
-Every message the bot handles is written as one JSON line to `logs/YYYY-MM-DD.jsonl`: who said what, the request Rocky was sent as Context shows it (`context`), what it said and reacted with, every API call with its purpose, cost, why it stopped and its message id, and the cost of them all. Lines from before have OpenRouter's billing instead: what it charged and what our own Anthropic key paid (`byok_cost`), the provider and its generation id. A Rocky turn keeps its events from Rocky's log in `rocky_events`. `logs/` holds what people said in the server, so it's gitignored: keep it local and delete old days whenever.
+Every message the bot handles is written as one JSON line to `logs/YYYY-MM-DD.jsonl`: who said what, the request Rocky was sent as Context shows it (`context`), what it said and reacted with, every API call with its purpose, cost, why it stopped and its message id, and the cost of them all. A Rocky turn keeps its events from Rocky's log in `rocky_events`. `logs/` holds what people said in the server, so it's gitignored: keep it local and delete old days whenever.
 
 ### Rocky's logs
 
