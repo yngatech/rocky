@@ -36,7 +36,7 @@ Optional files next to `rocky_bot.py`, all gitignored. Lists are one entry per l
 - `rocky_body.txt`: the book's narration of what Rocky looks like and is made of, a paragraph per passage with blank lines between, so he knows drawings of himself. Shown as narration, apart from his lines.
 - `rocky_book.txt`: the novel as text, a paragraph a line, for `think_back`. `uv run --with-requirements requirements.txt python rocky_book.py` cuts it into `rocky_book.json` (gitignored too), which is what the bot reads, and picks up new or rebuilt without a restart; without that file Rocky has no `think_back` and isn't told of it.
 - `dm_users.txt`: Discord user IDs whose DMs get answered, no mention needed. Other DMs are ignored. What's said in DMs never makes it into a status.
-- `admins.txt`: Discord user IDs who can change `/settings`, as well as the bot's owner in Discord's developer portal.
+- `admins.txt`: Discord user IDs who can change `/settings` and use `/nudge`, as well as the bot's owner in Discord's developer portal.
 
 In the Discord developer portal, enable **Message Content Intent**. The bot needs **Read Message History** (to rebuild history and catch up after a restart), **Add Reactions** (for Rocky's `react`) and **Create Public Threads** (for `!nocontext`).
 
@@ -60,6 +60,7 @@ Rocky can ping people by writing `@` and their full display name (`@Pip Meadow, 
 
 ## Commands
 
+- `/nudge` lets a bot admin privately preview what Rocky would say if he joined the conversation on his own. Run it in a server channel without tagging him. He reads his usual channel history and can look at pictures, without showing a typing indicator. **Send** posts the preview as a new message without pinging anyone, applies any memory changes and adds the reactions shown. The draft disappears if you choose **Cancel**, wait five minutes or the bot restarts. If Rocky has taken another turn in the channel or his proposed memory changes conflict with a newer turn, run `/nudge` again. Drafting uses model credit even if you cancel. For an unsent draft, the daily log keeps only the request and cost details.
 - `/settings` shows how often a new status is made (`STATUS_EVERY`) and Rocky's context window (`LOG_TOKENS`), visible only to you. Admins get a menu under each: a status every 1 to 24 hours, or off, and a window of 25K to 90K tokens (past 100K Haiku charges 5× for the whole prompt). A smaller window takes effect after Rocky's next turn, when the oldest half of its log goes; a much smaller one can take a few turns, halving each time. Kept in `settings.json` (gitignored). The menus stop working after 15 minutes or a restart. Works in a DM too.
 
 Right-click (long-press on mobile) a reply, the message that woke Rocky, or a posted status and pick from **Apps** for answers only you see:

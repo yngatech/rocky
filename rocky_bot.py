@@ -347,7 +347,7 @@ async def llm_status(bot_name, opener, chat=""):
 # DMs: only from the Discord user IDs in dm_users.txt (gitignored, one per line, "#" comments) — every reply costs
 # credit, and nobody else sees what's said in private. Restart the bot to pick up changes.
 DM_USERS_PATH = Path(__file__).parent / "dm_users.txt"
-# Admins, who can change the settings below with /settings: the user IDs in admins.txt (gitignored, the same format), and
+# Admins, who can change /settings and use /nudge: the user IDs in admins.txt (gitignored, the same format), and
 # the bot's owner in Discord's developer portal. Restart the bot to pick up changes.
 ADMINS_PATH = Path(__file__).parent / "admins.txt"
 
@@ -433,7 +433,7 @@ waking = True
 bot = commands.Bot(command_prefix="!", intents=intents, status=discord.Status.idle, activity=WAKING)
 gen_lock = asyncio.Lock()
 
-# The diagnostic actions (below) are registered with Discord each start, so a change to them shows up. If that
+# App commands are registered with Discord each start, so a change to them shows up. If that
 # fails, the ones registered last time stay — no reason to keep the bot offline.
 async def setup_hook():
     try:
@@ -827,6 +827,13 @@ def history_entries(scanned, known=()):
             entry["reply"], entry["reply_id"], entry["reply_at"] = message_text(r), r.id, r.created_at
             entry["reply_users"] = message_users(r)
     return [(entry, replies.get(entry["id"])) for entry in found]
+
+# A message or slash command can be first after startup. Both have a Discord id to read back from.
+async def ensure_history(first):
+    ch = first.channel.id
+    if ch not in history_loaded:
+        history_loaded[ch] = asyncio.create_task(load_history(first))
+    await history_loaded[ch]
 
 async def load_history(first):
     ch = first.channel.id
@@ -1605,42 +1612,222 @@ def action_lines(shown):
         lines.append(f"-# {line}")
     return lines
 
+async def sync_history(chat, where, entries):
+    if not chat.seeded:
+        entries = await earlier_history(where, entries) + entries
+    rh.sync(chat, entries)
+    return entries
+
+def record_turn(chat, turn, bot_name):
+    # its last request and what it answered, before a jump can drop any of it
+    sent = request_items(**rh.render(chat, bot_name, until=turn.events[-1] if turn.events else turn.woke))
+    note(context=request_record(sent, 1 + len(turn.events), len(chat.shown) if chat.space else None))
+    note(llm="rocky", llm_model=LLM_MODEL,
+         llm_messages=sum(e["type"] == "message" for e in chat.events), harness_requests=turn.requests,
+         memory_kept=[list(k) for k in turn.kept],
+         # a look's pictures stay in Rocky's log, and are only counted here: logs/ keeps every day
+         rocky_events=[e | {"pictures": len(e["pictures"])} if e.get("pictures") else e for e in turn.events])
+
+
+async def add_reaction(channel, target, emoji, vocab):
+    try:
+        await channel.get_partial_message(target).add_reaction(vocab.get(emoji, emoji))
+        return True
+    except (discord.HTTPException, TypeError) as e:  # an emoji Discord doesn't know, or a message gone
+        log.warning(f"[ROCKY] react {emoji} on {target} failed: {e}")
+        return False
+
+
+# A draft gets one trace when decided, or at shutdown if its buttons are still open.
+pending_drafts = set()
+
+class NudgeView(discord.ui.View):
+    def __init__(self, interaction, chat):
+        super().__init__(timeout=300)
+        self.original, self.chat = interaction, chat
+        self.anchor = chat.events[-1]
+        self.before = copy.deepcopy(rh.memory(chat.space)) if chat.space else {}
+        self.memory = copy.deepcopy(self.before)
+
+    async def draft(self, last):
+        chat = copy.deepcopy(self.chat)
+        chat.keep = False
+        name = self.original.guild.me.display_name
+        self.record = {"at": rh.clock().isoformat(timespec="seconds"), "channel": chat.channel,
+                       "channel_id": chat.channel_id, "message": "/nudge", "bot_name": name,
+                       "cost": 0.0, "requests": 0}
+        pending_drafts.add(self)
+        token = trace.set(self.record)
+        start = time.monotonic()
+        try:
+            turn = self.turn = await rh.take_turn(chat, last, name, draft_memory=self.memory)
+            if not turn.text:
+                return "Rocky didn't come up with a message."
+            self.content = "\n".join([turn.text, *action_lines(turn.shown)])
+            if len(self.content) > MESSAGE_LIMIT:
+                return "Rocky's draft was too long to send as one message."
+            record_turn(chat, turn, name)
+            self.reactions = []
+            for n, emoji in turn.reactions:
+                if target := chat.discord_id(n):
+                    self.reactions.append((chat.channel_of(n), target, emoji))
+            self.asked = chat.asked
+        finally:
+            self.record["seconds"] = round(time.monotonic() - start, 1)
+            trace.reset(token)
+
+    def finish(self):
+        if self not in pending_drafts:
+            return
+        pending_drafts.remove(self)
+        self.stop()
+        if "reply_id" in self.record:
+            write_trace(self.record)
+        elif self.record.get("api_calls"):
+            # Only usage for unsent drafts. The text, tool calls and context stay private.
+            fields = ("at", "channel_id", "cost", "requests", "api_calls", "seconds")
+            write_trace({"nudge": "unsent"} | {k: self.record[k] for k in fields if k in self.record})
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.original.user.id or not await is_admin(interaction.user):
+            await interaction.response.send_message("Only the admin who asked for this draft can use it.", ephemeral=True)
+            return False
+        return True
+
+    async def on_timeout(self):
+        self.finish()
+        try:
+            await self.original.edit_original_response(content="Draft expired.", embed=None, view=None)
+        except discord.NotFound:  # already dismissed
+            pass
+
+    @discord.ui.button(label="Cancel")
+    async def cancel(self, interaction, button):
+        if self.is_finished():
+            return
+        self.finish()
+        await interaction.response.edit_message(content="Cancelled.", embed=None, view=None)
+
+    @discord.ui.button(label="Send", style=discord.ButtonStyle.success)
+    async def send(self, interaction, button):
+        if self.is_finished():
+            return
+        self.stop()
+        handling.add(task := asyncio.current_task())
+        try:
+            await interaction.response.edit_message(content="Sending…", embed=None, view=None)
+            async with gen_lock:
+                error = await self.publish()
+            if error:
+                await interaction.edit_original_response(content=error)
+                return
+            vocab = emoji_vocabulary(self.original.guild)
+            result = "Sent."
+            for cid, target, emoji in self.reactions:
+                channel = self.original.channel
+                if channel.id != cid:
+                    channel = bot.get_partial_messageable(cid)
+                if not await add_reaction(channel, target, emoji, vocab):
+                    result = "Sent, but some reactions failed."
+            await interaction.edit_original_response(content=result)
+        finally:
+            self.finish()
+            handling.discard(task)
+
+    async def publish(self):
+        chat, turn, channel = self.chat, self.turn, self.original.channel
+        # Insert the turn where its request ended. Chatter since then keeps its place and any turn of its own.
+        pos = next((i + 1 for i, e in enumerate(chat.events) if e is self.anchor), None)
+        if (pos is None or any(e["type"] == "rocky" and not e.get("elsewhere") for e in chat.events[pos:])
+                or turn.kept and rh.memory(chat.space) != self.before):
+            return "Rocky has moved on. Run /nudge again for a fresh draft."
+        try:
+            sent = await channel.send(self.content, allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException:
+            return "Couldn't send the draft."
+        turn.spoke["id"] = sent.id
+        chat.ids[str(sent.id)] = "you"
+        chat.events[pos:pos] = [turn.woke, *turn.events]
+        rh.refresh_if_cold(chat, self.asked)
+        chat.asked = max(chat.asked or self.asked, self.asked)
+        chat.bot_name = self.record["bot_name"]
+        del chat.warmed[:self.record.get("warm_ups", 0)]
+        if self.memory != self.before:
+            rh.memories[chat.space] = self.memory
+            rh.memories_changed()
+        rh.jump(chat)
+        rh.changed(chat)
+        self.record.update(reply=turn.text, reply_id=sent.id, sent=self.content)
+
+
+@bot.tree.command(name="nudge", description="Privately preview what Rocky would say in this channel")
+@discord.app_commands.guild_only()
+async def nudge_command(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    if not await is_admin(interaction.user):
+        await interaction.edit_original_response(content="Only bot admins can nudge Rocky.")
+        return
+    if not interaction.permissions.read_message_history or not interaction.app_permissions.read_message_history:
+        await interaction.edit_original_response(content="You and Rocky both need Read Message History here.")
+        return
+    if has_credit is False:
+        await interaction.edit_original_response(content="Rocky is out of credit.")
+        return
+    view = None
+    try:
+        channel = interaction.channel
+        await ensure_history(interaction)
+        chat = rh.log_for(channel)
+        await sync_history(chat, channel, channel_history[channel.id])
+        async with gen_lock:
+            last = next((e for e in reversed(chat.events) if e["type"] == "message" and not e.get("deleted")), None)
+            if not last:
+                reason = "No chat to read here yet."
+            else:
+                view = NudgeView(interaction, chat)
+                reason = await view.draft(last)
+    except Exception:
+        log.exception("Drafting Rocky's message failed")
+        reason = "Couldn't draft a message."
+    if reason:
+        if view is not None:
+            view.finish()
+        await interaction.edit_original_response(content=reason)
+        return
+    links = [f"{emoji} on [this message](https://discord.com/channels/{interaction.guild.id}/{cid}/{target})"
+             for cid, target, emoji in view.reactions]
+    embed = discord.Embed(title="Reactions", description="\n".join(links)) if links else None
+    try:
+        await interaction.edit_original_response(content=view.content, embed=embed, view=view,
+                                                 allowed_mentions=discord.AllowedMentions.none())
+    except discord.HTTPException:
+        view.finish()
+        raise
+
+
 # Rocky takes its turn in the channel's log (rocky_harness) — its message, its reactions on any message
 # there, and what it remembers. entries: the channel's history, for what the log hasn't seen (the first time, and
 # after a restart). where: the channel it answers in, if not m's — the thread m opened; chat: the log, if not where's.
 async def rocky_turn(m, entry, bot_name, entries, where=None, chat=None):
     where = where or m.channel
     chat = chat or rh.log_for(where)
-    if not chat.seeded:
-        entries = await earlier_history(where, entries) + entries
-    rh.sync(chat, entries)
+    entries = await sync_history(chat, where, entries)
     waking = rh.observe(m, chat)  # there already, unless it's one caught up on at startup
     if waking is None:  # nothing in it to answer: a bare !nocontext in a DM
         return
     async with gen_lock:  # no typing while it decides — it may only react (take_turn)
         turn = await rh.take_turn(chat, waking, bot_name, typing=where.typing)
     rh.changed(chat)  # saved whether or not it then posts: after a turn that only reacts, nothing else may change the log
-    # its last request and what it answered, before a jump can drop any of it
-    sent = request_items(**rh.render(chat, bot_name, until=turn.events[-1] if turn.events else turn.woke))
-    note(context=request_record(sent, 1 + len(turn.events), len(chat.shown) if chat.space else None))
+    record_turn(chat, turn, bot_name)
     rh.jump(chat)
-    note(llm="rocky", llm_model=LLM_MODEL,
-         llm_messages=sum(e["type"] == "message" for e in chat.events), harness_requests=turn.requests,
-         memory_kept=[list(k) for k in turn.kept],
-         # a look's pictures stay in Rocky's log, and are only counted here: logs/ keeps every day
-         rocky_events=[e | {"pictures": len(e["pictures"])} if e.get("pictures") else e for e in turn.events])
     vocab = emoji_vocabulary(m.guild)
     for n, emoji in turn.reactions:
         target = m.id if n == waking["n"] else chat.discord_id(n)
         # where the message is: a thread's first is in the channel it was opened from
         cid = m.channel.id if target == m.id else chat.channel_of(n)
         channel = where if cid == where.id else m.channel if cid == m.channel.id else bot.get_partial_messageable(cid)
-        try:
-            await channel.get_partial_message(target).add_reaction(vocab.get(emoji, emoji))
-            if target == m.id:
-                entry["reaction"] = emoji
-        except (discord.HTTPException, TypeError) as e:  # an emoji Discord doesn't know, or a message gone
-            log.warning(f"[ROCKY] react {emoji} on {target} failed: {e}")
+        if await add_reaction(channel, target, emoji, vocab) and target == m.id:
+            entry["reaction"] = emoji
     if turn.reactions:
         note(reaction=" ".join(e for _, e in turn.reactions))
         log.info(f"[REACT] {' '.join(e for _, e in turn.reactions)} (${trace.get()['cost']:.5f})")
@@ -1752,10 +1939,7 @@ async def handle(m):
             note(channel=thread.name, channel_id=thread.id, from_channel_id=m.channel.id)
     else:
         thread, where = None, m.channel
-        # Shared task, so messages arriving while it loads wait for it instead of loading twice
-        if m.channel.id not in history_loaded:
-            history_loaded[m.channel.id] = asyncio.create_task(load_history(m))
-        await history_loaded[m.channel.id]
+        await ensure_history(m)
         entry = add_history(m.channel.id, history_entry(m))
         if rh.no_memories(m.channel):
             note(no_context=True)
@@ -1851,6 +2035,8 @@ async def main():
             log.info(f"[STOP] finishing {len(handling)} message(s) in progress — Ctrl-C again to quit now")
             await asyncio.gather(*handling, return_exceptions=True)
         # Writes that wait a moment so a burst writes once, done now rather than lost
+        for view in list(pending_drafts):
+            view.finish()
         rh.flush()
         if reactors_save is not None:
             reactors_save.cancel()
