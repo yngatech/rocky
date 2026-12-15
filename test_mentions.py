@@ -324,7 +324,7 @@ class OutgoingMentionTests(_BotCase):
 class KeepWarmTests(_BotCase):
     T = datetime(2026, 11, 2, 18, 0, tzinfo=timezone.utc)
     WARMED = answer(stop="max_tokens", uncached=4, cached=8996, output=0)
-    WARM_COST = (4 * .10 + 8996 * .01) / 1e6
+    WARM_COST = (4 * 2 + 8996 * .10) / 1e6
 
     def setUp(self):
         super().setUp()

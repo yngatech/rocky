@@ -1,6 +1,6 @@
 # rocky
 
-Discord bot named after Rocky, the Eridian engineer from *Project Hail Mary*: Claude Haiku, on Anthropic's Messages API, as Rocky himself ("Is called Biscuit. Small predator, no respect for hot liquid."), an agent with its own log of each channel, tools and memories.
+Discord bot named after Rocky, the Eridian engineer from *Project Hail Mary*: Claude Sonnet 5.5, on Anthropic's Messages API, as Rocky himself ("Is called Biscuit. Small predator, no respect for hot liquid."), an agent with its own log of each channel, tools and memories.
 
 Forked from [lyramakesmusic/jevbot](https://github.com/lyramakesmusic/jevbot), where it began as Jev, [TypeSafe's](https://openrouter.ai/~typesafe/jev-latest) decision model made to talk one word at a time ("Band is from california in san los angeles. Las angels."). Jev wrote here until October 2026; it's in the git history.
 
@@ -61,7 +61,7 @@ Rocky can ping people by writing `@` and their full display name (`@Pip Meadow, 
 ## Commands
 
 - `/nudge` lets a bot admin privately preview what Rocky would say if he joined the conversation on his own. Run it in a server channel without tagging him. Use `/nudge prompt:keep it short` to guide just this draft. Leave the prompt blank to let Rocky decide. The prompt stays out of Context and channel history. He reads his usual channel history and can look at pictures, without showing a typing indicator. **Send** posts the preview as a new message without pinging anyone, applies any memory changes and adds the reactions shown. The draft disappears if you choose **Cancel**, wait five minutes or the bot restarts. If Rocky has taken another turn in the channel or his proposed memory changes conflict with a newer turn, run `/nudge` again. Drafting uses model credit even if you cancel. For an unsent draft, the daily log keeps only the request and cost details.
-- `/settings` shows how often a new status is made (`STATUS_EVERY`) and Rocky's context window (`LOG_TOKENS`), visible only to you. Admins get a menu under each: a status every 1 to 24 hours, or off, and a window of 25K to 90K tokens (past 100K Haiku charges 5× for the whole prompt). A smaller window takes effect after Rocky's next turn, when the oldest half of its log goes; a much smaller one can take a few turns, halving each time. Kept in `settings.json` (gitignored). The menus stop working after 15 minutes or a restart. Works in a DM too.
+- `/settings` shows how often a new status is made (`STATUS_EVERY`) and Rocky's context window (`LOG_TOKENS`), visible only to you. Admins get a menu under each: a status every 1 to 24 hours, or off, and a window of 25K to 90K tokens. A smaller window takes effect after Rocky's next turn, when the oldest half of its log goes; a much smaller one can take a few turns, halving each time. Kept in `settings.json` (gitignored). The menus stop working after 15 minutes or a restart. Works in a DM too.
 
 Right-click (long-press on mobile) a reply, the message that woke Rocky, or a posted status and pick from **Apps** for answers only you see:
 
@@ -73,7 +73,7 @@ These all read the last `LOG_DAYS` (7) of `logs/`, finding the message by its id
 
 ## Rocky
 
-Haiku is Rocky, in every channel and DM. Each channel is Rocky's own conversation, kept by `rocky_harness.py` as an append-only log in `rocky_logs/` (gitignored).
+Sonnet is Rocky, in every channel and DM. Each channel is Rocky's own conversation, kept by `rocky_harness.py` as an append-only log in `rocky_logs/` (gitignored).
 
 - **The log**: people's messages, reactions and edits come in as user turns, written as XML with who, when and what they reply to (`<message id="12" from="pip" at="18:01" to="you" woke_you="yes">…</message>`); Rocky's turns are the assistant's. It takes everything said in the channel, and after a restart what it missed is added at the end. A channel gets a log the first time Rocky is woken there, filled from its history back to half of `LOG_TOKENS` (`FILL`) or `FILL_SCAN` (3000) messages, leaving out `!nocontext` messages and reactions to the bot's old replies.
 - **Waking**: a tag, its name in plain text or a reply with the ping on wakes it. It thinks first (low effort), then what it writes is posted as its reply. Spoken to, it answers in words, and a question or a request always gets them.
@@ -86,10 +86,8 @@ Haiku is Rocky, in every channel and DM. Each channel is Rocky's own conversatio
   - For `bar`, `order`, `look` and `think_back`, what Rocky writes waits for the result, so it can't promise a pint the bar won't serve.
 - **Memories**: facts are kept in `rocky_memories.json` (gitignored), shared by a server's channels, each DM its own. They're shown in a `<memories>` block before the log, a snapshot only rebuilt after a quiet stretch (below); facts kept or forgotten since are in the log as its calls.
 - **The cache**: nothing earlier in the log is ever rewritten, so each request starts with the one before it and the prompt cache covers all but the newest events. The cache is only rebuilt when the log outgrows `LOG_TOKENS` (90K, counted at `CHARS_PER_TOKEN`, 2.2 characters a token; set in `/settings`) and its oldest half goes, or after an hour without a request, when it has expired anyway. A picture Rocky looked at counts ~1400 tokens. A deleted message is marked straight away (`<deleted id="12"/>`), since Rocky already saw it, and blanked, with its edits, after a quiet stretch: at the next warm-up, or at a turn after the cache has gone.
-- **Keeping it warm**: so a reply after a quiet hour isn't read in full (~6s and ~$0.015 on a 75K log, against ~2.5s and ~$0.0008), a channel Rocky took a turn in within `KEEP_WARM_HOURS` (25: a day, and an hour for people who come back at about the same time the next day; 0 for none) gets a warm-up 50 minutes after its last request: the request its last turn made, up to that turn's cache mark, with no output (`max_tokens` 0). Reading the log resets the cache's hour, at the cache-read price (~$0.0008 on a 75K log; reads don't count towards Anthropic's input tokens a minute). One channel a minute, none while a turn or status is being made or out of credit, and after a restart only those whose hour isn't up. Each is its own line in `logs/` (`"warm": true`), never a turn on the Rocky page or in the actions. Over two weeks of the live bot, it would have sent ~33 a day for ~$0.02, and made 13 of 18 cold replies warm.
+- **Keeping it warm**: a channel Rocky spoke in within the last `KEEP_WARM_HOURS` (25, or 0 to disable) gets a warm-up 50 minutes after its last request. It reads up to the last cache mark with no output (`max_tokens` 0), resetting the cache's hour. On Sonnet 5.5, refreshing an unchanged 75K-token prefix costs ~$0.0075, against ~$0.30 to write it for an hour. A changed prefix can mean a new write even on a warm-up. One channel a minute, none while a turn or status is being made or out of credit, and after a restart only those whose hour isn't up. Each is its own line in `logs/` (`"warm": true`), never a turn on the Rocky page or in the actions.
 - **Updates**: when the bot starts on new code, each log is told of commits to `rocky_harness.py` since it last was, by subject alone (`<update>give Rocky a bar to order drinks from</update>`), so Rocky knows what changed if asked but doesn't announce it. A commit whose message has the line `Rocky-update: none` isn't told: plumbing he needn't hear of.
-
-On short synthetic chats, a turn costs ~0.036¢ and takes ~4s to reply, with 86% of the prompt read from the cache.
 
 Images and links are shown as tags: a link by its embed's title, or its site and path words until Discord adds the embed (`[gif: Azumanga Daioh Sakai: 100% Real, True, Based]`, `[link: <headline>]`), attachments and stickers as `[photo]`, `[video]`, `[sticker: name]`, and standalone embeds as `[embed: ...]`, cut to `EMBED_WORDS` (20) words. Rocky can `look` at the pictures.
 
@@ -97,7 +95,7 @@ After a restart, a channel's log catches up missed messages from its last `HISTO
 
 ## Status
 
-Every `STATUS_EVERY` (180) minutes the bot makes a new custom status, written as the rest of a diary entry that starts "I feel", "I'm thinking about" or "I wonder", in turn, by Rocky in one Haiku request.
+Every `STATUS_EVERY` (180) minutes the bot makes a new custom status, written as the rest of a diary entry that starts "I feel", "I'm thinking about" or "I wonder", in turn, by Rocky in one Sonnet request.
 
 - Every status has the last `STATUS_CHAT` (8) messages from the most recently active channel in view, and the last `STATUS_RECENT` (7) statuses, so it writes about that day instead of saying the same thing again. If the request fails, it keeps the previous status.
 - A new one is only made once someone has said something since the last, so a quiet stretch costs nothing.
@@ -156,7 +154,7 @@ python rocky_replay.py --fresh "@rocky get me a stout"  # a short synthetic chat
 python rocky_replay.py "@rocky soup?" --with "fern: @rocky tea?"  # another to it, there before its turn
 ```
 
-A turn on the live log is ~80K input tokens on `ANTHROPIC_API_KEY_EVAL`: ~$0.016 for the first of a run, which writes the log to its workspace's cache, and ~$0.0008 after. Run them one at a time: that first one counts towards Anthropic's input tokens a minute. Its output can quote the live log, so keep it local.
+For an 80K-token log, the first replay on `ANTHROPIC_API_KEY_EVAL` costs about $0.32 to write the log to the eval workspace's cache. Each subsequent request costs about $0.008 to read that prefix, plus new input and output. Run replays one at a time because the first write counts towards Anthropic's input tokens per minute. Its output can quote the live log, so keep it local.
 
 ## Credits
 

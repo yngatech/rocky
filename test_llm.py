@@ -20,12 +20,13 @@ class RequestAndCreditTests(unittest.IsolatedAsyncioTestCase):
         self.trace = traced(self)
         patch_all(self, [(j, "has_credit", True), (j, "TIMEZONE", j.ZoneInfo("UTC"))])
 
-    async def test_long_prompt_costs_five_times_as_much(self):
-        for cached, want in [(99_000, 99_000 * .01 / 1e6), (120_000, 120_000 * .05 / 1e6)]:
-            with self.subTest(cached=cached), claude(answer("Is Biscuit.", uncached=0, cached=cached, output=0)):
+    async def test_sonnet_prices_cache_reads_the_same_above_100k(self):
+        for cached in (99_000, 120_000):
+            with self.subTest(cached=cached), claude(answer("Is Biscuit.", uncached=0, cached=cached, output=0)) as api:
                 t = traced(self)
                 await said("cat?")
-            self.assertAlmostEqual(t["cost"], want)
+                self.assertEqual(api.call_args.kwargs["model"], "claude-sonnet-5-5")
+                self.assertAlmostEqual(t["cost"], cached * .10 / 1e6)
 
     async def test_failed_or_cut_off_request_gives_nothing(self):
         with claude(api_error(400, "invalid_request_error", "Invalid `signature` in `thinking` block")) as api, \

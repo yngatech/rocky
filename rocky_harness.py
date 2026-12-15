@@ -39,9 +39,9 @@ def bind(bot_module):
     global j
     j = bot_module
 
-LOG_TOKENS = 90_000         # a log's size before its oldest half goes — under Haiku's 100K price step; set in /settings
-MAX_LOG_TOKENS = 90_000     # the most /settings allows: past 100K, Haiku charges 5× for the whole prompt
-CHARS_PER_TOKEN = 2.2       # Haiku's, in our chat — a log is measured in characters, LOG_TOKENS turned into them
+LOG_TOKENS = 90_000         # a log's size before its oldest half goes, set in /settings
+MAX_LOG_TOKENS = 90_000     # the most /settings allows
+CHARS_PER_TOKEN = 2.2       # estimate for our chat — a log is measured in characters, LOG_TOKENS turned into them
 EVENT_CHARS = 60            # what an event's tags and attributes add to its text, counting a log's characters
 FILL = 0.5                  # a new log, filled from the channel's history up to this share of LOG_TOKENS
 MAX_TOKENS = 8000           # its thinking, its message and its tool calls, only to stop a runaway: live, ≤300 a request

@@ -1,5 +1,5 @@
 """
-The Discord bot: Rocky, Haiku as the Eridian engineer from Project Hail Mary, with each channel its own conversation
+The Discord bot: Rocky, Sonnet as the Eridian engineer from Project Hail Mary, with each channel its own conversation
 (rocky_harness), and a custom status it writes now and then.
 """
 
@@ -115,22 +115,18 @@ def unrender(text):
 # The Messages API, through the SDK, which retries what's worth retrying (429s, 5xx, timeouts) twice itself
 client = anthropic.AsyncAnthropic(api_key=os.environ["ANTHROPIC_API_KEY"], timeout=60)
 
-# Haiku's prices, in $ per million tokens, from https://platform.claude.com/docs/en/about-claude/pricing: a request
-# whose prompt (cache reads and writes counted) is over LONG_PROMPT tokens pays LONG_PRICES for all of it
-PRICES = {"input": 0.10, "cache_write_5m": 0.125, "cache_write_1h": 0.20, "cache_read": 0.01, "output": 0.50}
-LONG_PROMPT = 100_000
-LONG_PRICES = {k: v * 5 for k, v in PRICES.items()}
+# Sonnet 5.5, USD per million tokens: https://platform.claude.com/docs/en/about-claude/pricing
+PRICES = {"input": 2, "cache_write_5m": 2.50, "cache_write_1h": 4, "cache_read": 0.10, "output": 10}
 
 # What a response's usage cost, and its prompt's size: Anthropic counts tokens, not money, and input_tokens is only
 # what was neither read from the cache nor written to it
 def usage_cost(usage):
     read, written = usage.cache_read_input_tokens or 0, usage.cache_creation_input_tokens or 0
     prompt = usage.input_tokens + read + written
-    price = LONG_PRICES if prompt > LONG_PROMPT else PRICES
     by_ttl = usage.cache_creation
     short = by_ttl.ephemeral_5m_input_tokens if by_ttl else 0  # every mark of ours is an hour's, but as billed
-    cost = (usage.input_tokens * price["input"] + read * price["cache_read"] + short * price["cache_write_5m"]
-            + (written - short) * price["cache_write_1h"] + usage.output_tokens * price["output"]) / 1e6
+    cost = (usage.input_tokens * PRICES["input"] + read * PRICES["cache_read"] + short * PRICES["cache_write_5m"]
+            + (written - short) * PRICES["cache_write_1h"] + usage.output_tokens * PRICES["output"]) / 1e6
     return prompt, cost
 
 
@@ -172,14 +168,14 @@ def recent_chat():
     h = max(active, key=lambda h: h[-1]["at"])[-STATUS_CHAT:]
     return "\n".join(f"{e['name']}: {unrender(e['content'])}" for e in h)
 
-# Haiku is Rocky, the Eridian engineer from Project Hail Mary who the bot is named after. It answers as Rocky itself:
+# Sonnet is Rocky, the Eridian engineer from Project Hail Mary who the bot is named after. It answers as Rocky itself:
 # the channel as its conversation, with tools to react and remember (rocky_harness). Statuses it writes from a prompt
 # of its own (llm_status).
-LLM_MODEL = "claude-haiku-5-5"
+LLM_MODEL = "claude-sonnet-5-5"
 LLM_WINDOW = 1_000_000          # its context window, in tokens, for Context's usage
 LLM_MAX_TOKENS = 60             # only to stop a runaway status
-# A status without thinking, as it was written through OpenRouter (reasoning off), at the model's default effort
-STATUS_THINKING = {"type": "disabled"}
+# Statuses use no tools, so between_tools leaves the short output budget for the status itself.
+STATUS_THINKING = {"type": "between_tools"}
 # Real lines of Rocky's from the book and film, one per line ("#" comments), shown to the LLM as examples. Gitignored:
 # they're quotes from copyrighted works, so they stay out of this public repo. Without the file it goes by the rules.
 ROCKY_LINES_PATH = Path(__file__).parent / "rocky_lines.txt"
