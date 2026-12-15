@@ -5,13 +5,16 @@ Discord and the Messages API faked and the bot's logs in a temporary directory.
 """
 
 import asyncio
+import io
 import json
 from collections import defaultdict
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 
-from fakes import Discord, answer, api_error, claude, isolate_rocky, patch_all
+from fakes import Discord, answer, api_error, claude, isolate_rocky, patch_all, session
 import rocky_bot as j
 import rocky_book
 import rocky_harness as rh
@@ -48,7 +51,7 @@ class AnsweringTests(unittest.IsolatedAsyncioTestCase):
         isolate_rocky(self, here.name)
         patch_all(self, [(j, "LOG_DIR", Path(here.name) / "logs"), (j, "STATUS_PATH", Path(here.name) / "status.json"),
                          (j, "STATUS_CHANNEL", self.discord.channels["diary"].id), (j, "STATUS_EVERY", 180),
-                         (j, "has_credit", True),
+                         (j, "has_credit", True), (j, "ADMINS", {500}), (j.bot, "is_owner", AsyncMock(return_value=False)),
                          (j, "channel_history", defaultdict(list)), (j, "history_loaded", {}), (j, "taken", {}),
                          (j, "heard", False), (j, "tried_at", None), (j, "status", None), (j, "status_turn", 0),
                          (j, "recent_statuses", []), (j, "gen_lock", asyncio.Lock())])
@@ -62,6 +65,142 @@ class AnsweringTests(unittest.IsolatedAsyncioTestCase):
             await j.on_message(m)
         self.sent = [c.kwargs for c in api.call_args_list]
         return m
+
+    def nudge_interaction(self, user=500):
+        perms = SimpleNamespace(read_message_history=True)
+        return SimpleNamespace(id=next(self.discord.ids), channel=self.discord.channels["bot-spam"],
+                               guild=self.discord.guild, user=SimpleNamespace(id=user), permissions=perms,
+                               app_permissions=perms, response=AsyncMock(), edit_original_response=AsyncMock())
+
+    async def nudge(self, *answers, user=500):
+        interaction = self.nudge_interaction(user)
+        with claude(*answers) as api:
+            await j.bot.tree.get_command("nudge").callback(interaction)
+        interaction.response.defer.assert_awaited_once_with(ephemeral=True)
+        return interaction.edit_original_response.await_args.kwargs, api
+
+    def traces(self):
+        return [json.loads(line) for path in sorted(j.LOG_DIR.glob("*.jsonl")) for line in path.read_text().splitlines()]
+
+    async def test_nudge_is_private_until_sent_and_preserves_the_conversation(self):
+        channel = self.discord.channels["bot-spam"]
+        channel.typing = Mock(side_effect=AssertionError("typing while drafting"))
+        channel.send = AsyncMock(wraps=channel.send)
+        self.discord.say("bot-spam", "pip", "!nocontext private question")
+        person = SimpleNamespace(id=501, bot=False, display_name="fern")
+        m = self.discord.post(channel, "my cat sleeps in the box", person)
+        m.attachments = [SimpleNamespace(content_type="image/png", url="https://cdn.example/cat.png")]
+        channel.fetch_message = AsyncMock(return_value=m)
+        web, response = session(), session()
+        web.get.return_value = response
+        picture = io.BytesIO()
+        rh.Image.new("RGB", (2, 2)).save(picture, "PNG")
+        response.status, response.content.read = 200, AsyncMock(side_effect=[picture.getvalue(), b""])
+        with patch.object(j.aiohttp, "ClientSession", return_value=web):
+            draft, api = await self.nudge(answer(calls=[("look", {})]),
+                                          answer("Box is best bed.", [("react", {"emoji": "📦"}),
+                                                                      ("remember", {"about": "fern", "fact": "has a cat"})]))
+        channel.fetch_message.assert_awaited_once_with(m.id)
+        chat = j.text_of(api.await_args_list[0].kwargs["messages"][-1]["content"])
+        self.assertIn("my cat sleeps in the box [photo]", chat)
+        self.assertNotIn("private question", chat)
+        self.assertNotIn("woke_you", chat)
+        self.assertIn("Chime in", chat)
+        self.assertEqual(api.await_args.kwargs["messages"][-1]["content"][0]["content"][1]["type"], "image")
+        self.assertEqual(draft["content"], "Box is best bed.\n-# 👀 looked at the picture\n-# 🧠 remembered: fern has a cat")
+        self.assertIn(f"/{channel.id}/{m.id}", draft["embed"].description)
+        self.assertEqual(draft["allowed_mentions"].to_dict()["parse"], [])
+        channel.send.assert_not_awaited()
+        self.assertEqual(self.discord.reactions, [])
+        self.assertEqual(rh.memory("400")["facts"], [])
+        self.assertFalse(j.LOG_DIR.exists())
+
+        view, click = draft["view"], self.nudge_interaction()
+        self.assertFalse(await view.interaction_check(self.nudge_interaction(501)))
+        self.assertTrue(await view.interaction_check(click))
+        j.STATUS_CHANNEL = channel.id
+        await j.post_status("I wonder where the cat is.")
+        channel.send.reset_mock()
+        await j.on_message(self.discord.post(channel, "still asleep", person))
+        await asyncio.gather(view.send.callback(click), view.send.callback(click))
+        channel.send.assert_awaited_once()
+        self.assertEqual(channel.send.await_args.kwargs["allowed_mentions"].to_dict()["parse"], [])
+        posted = channel.messages()[-1]
+        self.assertEqual(posted.content, draft["content"])
+        self.assertIsNone(posted.reference)
+        self.assertEqual(self.discord.reactions, [(m.id, "📦")])
+        self.assertEqual(rh.memory("400")["facts"][0]["fact"], "has a cat")
+        self.assertEqual(j.find_trace(channel.id, posted, lambda t: t.get("context"))["requests"], 2)
+        sent, = self.traces()
+        self.assertAlmostEqual(sent["cost"], 2 * TURN)
+        rh.flush()
+        rh.logs.clear()
+        await self.message("what did you say?", answer("Box is best bed."))
+        messages = self.sent[0]["messages"]
+        self.assertIn("still asleep", j.text_of(messages[-1]["content"]))
+        self.assertEqual(sum("Box is best bed." in j.text_of(m["content"]) for m in messages), 1)
+
+    async def test_cancel_and_failed_send_discard_the_whole_draft(self):
+        await self.message("I like pie", answer("Good.", [("remember", {"about": "pip", "fact": "likes pie"})]))
+        channel = self.discord.channels["bot-spam"]
+        chat = rh.log_for(channel)
+        before = list(chat.events)
+        reply = answer("Never liked pie.", [("forget", {"number": 1}), ("react", {"emoji": "🥧"})])
+        for button in ("Cancel", "Send"):
+            draft, _ = await self.nudge(reply)
+            self.assertIn("forgot: pip likes pie", draft["content"])
+            click = self.nudge_interaction()
+            channel.send = AsyncMock(side_effect=j.discord.Forbidden(SimpleNamespace(status=403, reason=""), "denied"))
+            view = draft["view"]
+            await next(b for b in view.children if b.label == button).callback(click)
+            self.assertTrue(view.is_finished())
+            self.assertEqual(channel.send.await_count, int(button == "Send"))
+            self.assertEqual(chat.events, before)
+            self.assertEqual(rh.memory("400")["facts"][0]["fact"], "likes pie")
+            self.assertEqual(self.discord.reactions, [])
+        _, cancelled, failed = self.traces()
+        for record in (cancelled, failed):
+            self.assertEqual(record["nudge"], "unsent")
+            self.assertAlmostEqual(record["cost"], TURN)
+            self.assertNotIn("Never liked pie", json.dumps(record))
+            self.assertFalse({"llm", "context", "rocky_events", "memory_kept"} & record.keys())
+
+    async def test_nudge_rejects_non_admins_and_stale_memory_changes(self):
+        refused, api = await self.nudge(answer("No."), user=501)
+        self.assertIn("admins", refused["content"])
+        api.assert_not_awaited()
+        await self.message("hi", answer("Hi."))
+        draft, _ = await self.nudge(answer("Pie.", [("remember", {"about": "pip", "fact": "likes pie"})]))
+        with claude(answer("Soup.", [("remember", {"about": "pip", "fact": "likes soup"})])):
+            await j.on_message(self.discord.say("diary", "pip", "I like soup"))
+        click = self.nudge_interaction()
+        await draft["view"].send.callback(click)
+        self.assertIn("again", click.edit_original_response.await_args.kwargs["content"])
+        self.assertEqual(self.discord.channels["bot-spam"].messages()[-1].content, "Hi.")
+        self.assertEqual([f["fact"] for f in rh.memory("400")["facts"]], ["likes soup"])
+
+    async def test_empty_channel_wordless_turn_and_expired_preview_never_post(self):
+        empty, api = await self.nudge()
+        self.assertNotIn("view", empty)
+        api.assert_not_awaited()
+        channel = self.discord.channels["bot-spam"]
+        message = self.discord.post(channel, "pie for dinner", SimpleNamespace(id=501, bot=False, display_name="fern"))
+        await j.on_message(message)
+        silent, _ = await self.nudge(answer(calls=[("react", {"emoji": "🥧"})]), answer())
+        self.assertNotIn("view", silent)
+        draft, _ = await self.nudge(answer("Good plan."))
+        view = draft["view"]
+        view.stop()  # discord.py stops the view before running on_timeout
+        await view.on_timeout()
+        self.assertTrue(view.is_finished())
+        self.assertIsNone(view.original.edit_original_response.await_args.kwargs["view"])
+        await view.send.callback(self.nudge_interaction())
+        self.assertEqual(channel.messages(), [message])
+        self.assertFalse(self.discord.reactions)
+        self.assertEqual([e["type"] for e in rh.log_for(channel).events], ["message"])
+        silent, expired = self.traces()
+        self.assertAlmostEqual(silent["cost"], 2 * TURN)
+        self.assertAlmostEqual(expired["cost"], TURN)
 
     async def conversation(self):
         # pip asks and Rocky answers: plainly, after a tool round trip, after a secret note and a look at the bar, and
@@ -108,7 +247,7 @@ class AnsweringTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status.content, "I feel granite is best rock.")
 
         # logs/ has a line for each, with what it cost, every request, and the ids of what was posted
-        lines = [json.loads(line) for path in sorted(j.LOG_DIR.glob("*.jsonl")) for line in path.read_text().splitlines()]
+        lines = self.traces()
         self.assertEqual([t.get("message_id") for t in lines],
                          [plain.id, remembered.id, secret.id, long.id, None, ran_out.id, broke.id])
         turns = {t.get("message_id"): t for t in lines}

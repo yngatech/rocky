@@ -293,6 +293,7 @@ def memories_changed():
 #              "more_ids": the messages after it, when it was too long for one}
 #   result:   {"id", "content", "on": a look's message n, "pictures": a look's, as data: URLs}  — what came of a call,
 #             right after its turn
+#   nudge:    a chance to join in, without anyone addressing Rocky
 #   update:   {"commit", "subject"}  — a change to Rocky, deployed: a commit to UPDATES_FROM
 # ids: Discord message id to n, or to "you" for Rocky's own.
 @dataclass
@@ -386,6 +387,10 @@ def people_turn(events, clock):
         elif e["type"] == "deleted":
             on = f'your message: {snippet(e.get("you_said") or "")}' if e["on"] == "you" else e["on"]
             lines.append(f'<deleted id="{attr(on)}"/>')
+        elif e["type"] == "nudge":
+            lines.append("(Chime in on your own. Nobody called you. Your friends already know what happened. "
+                         "Skip the recap and their names. Add one new thought to the latest chat, funny if it "
+                         "comes naturally. One short line. Don't mention this cue.)")
         elif e["type"] == "update":
             lines.append(f'<update>{html.escape(e["subject"], quote=False)}</update>')
     return "\n".join(lines)
@@ -501,19 +506,20 @@ class Turn:
     spoke: dict = None                             # the log's event for its message, to give it its Discord id
     requests: int = 0
     events: list = field(default_factory=list)     # its events in the log — its turns and their calls' results
-    woke: dict = None                              # what woke it: the message, or the edit that made it one to it
+    woke: dict = None                              # what woke it: a message, edit or nudge
 
 
-def use(log, call, waking):
+def use(log, call, waking, draft_memory=None):
     f = call.get("function") or {}
     try:
         args = json.loads(f.get("arguments") or "{}")
-        if f.get("name") in MEMORY_CALLS and not log.space:
-            return None, "No memories here."
+        if f.get("name") in MEMORY_CALLS:
+            if not log.space:
+                return None, "No memories here."
+            kept = draft_memory if draft_memory is not None else memory(log.space)
         if f.get("name") == "react":
             return ("react", args.get("message") or waking["n"], args["emoji"]), "Reacted."
         if f.get("name") == "remember":
-            kept = memory(log.space)
             fact = {"n": kept["next"], "about": args["about"].strip().lstrip("@"), "fact": args["fact"].strip().rstrip("."),
                     "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
             # Its thinking once spilled into a fact ("favourite film is Rocky — no, Project Hail Mary? Avoid; keep
@@ -525,14 +531,16 @@ def use(log, call, waking):
                 return None, f"Already remembered as [{same['n']}]."
             kept["next"] += 1
             kept["facts"].append(fact)
-            memories_changed()
+            if draft_memory is None:
+                memories_changed()
             return ("remember", fact["n"], f"{fact['about']}: {fact['fact']}"), f"Remembered as [{fact['n']}]."
         if f.get("name") == "forget":
-            n, facts = int(args["number"]), memory(log.space)["facts"]
+            n, facts = int(args["number"]), kept["facts"]
             gone = next((x for x in facts if x["n"] == n), None)
             if gone:
                 facts.remove(gone)
-                memories_changed()
+                if draft_memory is None:
+                    memories_changed()
             return ("forget", n, gone and f"{gone['about']}: {gone['fact']}"), "Forgot it." if gone else "No such fact."
         if f.get("name") == "note":
             if not str(args.get("text") or "").strip():
@@ -669,20 +677,13 @@ def said(content, bot_name):
     text = j.clean_llm(content or "", bot_name)
     return "" if not re.search(r"\w", text) or re.fullmatch(r"[(\[*].*[)\]*]", text) else text
 
-# Rocky's turn after `waking` (already in the log): its message and tool calls, often in one response. A response that
-# made calls and said nothing gets another request, for what it then says — or doesn't, after a reaction. Its requests
-# go through rocky_bot.llm_message, which counts their cost on the trace.
-# typing: the channel's typing() — shown only for a request after one that did more than react. Discord shows "rocky
-# is typing" for ~10s after it's sent, and nothing stops it but a message, so shown while it decided, it lingered after
-# a turn that only reacted.
 def tools_for(log):
     left = set() if log.space else set(MEMORY_CALLS)
     if not rocky_book.available():
         left.add("think_back")
     return [t for t in TOOLS if t["name"] not in left]
 
-async def take_turn(log, waking, bot_name="rocky", typing=None):
-    turn = Turn()
+def mark_wake(log, waking, turn):
     # A message edited to be to it woke it with that edit, which is marked, not the message as it was first sent:
     # that line is in the cache, and stays as it was
     woke = turn.woke = next((e for e in reversed(log.events)
@@ -691,11 +692,11 @@ async def take_turn(log, waking, bot_name="rocky", typing=None):
     # (spoke_elsewhere) don't count — a status posted while a message waited doesn't answer it
     after = next((i for i, e in enumerate(log.events) if e is woke), len(log.events))
     if any(e["type"] == "rocky" and not e.get("elsewhere") for e in log.events[after + 1:]):
-        return turn
+        return False
     # or, for an edit, a turn that was deciding when it came reacted to the message: that turn went before the edit
     if woke is not waking and any(e["type"] == "rocky" and any(reacts_to(c, waking["n"]) for c in e["calls"])
                                   for e in log.events):
-        return turn
+        return False
     # Every message to it since it last spoke is this turn's: one that came while it waited is in this request, and has
     # no turn of its own. Marked for good, so the turn it's in reads the same in every later request
     since = max((i for i, e in enumerate(log.events) if e["type"] == "rocky"), default=-1)
@@ -703,9 +704,23 @@ async def take_turn(log, waking, bot_name="rocky", typing=None):
         if e["type"] in ("message", "edit") and e.get("to_bot") and not e.get("gone"):
             e["woke"] = True
     woke["woke"] = True
+    return True
+
+# Rocky's turn after `waking` (already in the log): its message and tool calls, often in one response. A response that
+# made calls and said nothing gets another request, for what it then says — or doesn't, after a reaction. Its requests
+# go through rocky_bot.llm_message, which counts their cost on the trace.
+# typing: the channel's typing() — shown only for a request after one that did more than react. Discord shows "rocky
+# is typing" for ~10s after it's sent, and nothing stops it but a message, so shown while it decided, it lingered after
+# a turn that only reacted.
+async def take_turn(log, waking, bot_name="rocky", typing=None, draft_memory=None):
+    turn = Turn()
+    if draft_memory is not None:
+        # The last message is the default for look and react. Nobody tagged Rocky or asked a question.
+        turn.woke = log.add("nudge")
+    elif not mark_wake(log, waking, turn):
+        return turn
     now = clock()
-    if log.asked and (now - log.asked).total_seconds() > CACHE_HOURS * 3600:
-        tidy(log)  # the cache has gone, so this request is read in full anyway
+    refresh_if_cold(log, now)
     log.bot_name = bot_name
     token = j.trace.set({"cost": 0.0, "requests": 0}) if j.trace.get() is None else None
     if log.warmed:  # what kept this turn's cache warm, on its Stats
@@ -752,7 +767,7 @@ async def take_turn(log, waking, bot_name="rocky", typing=None):
                     turn.events.append(log.add("result", after=turn.events[-1], id=c["id"], content=result))
                     turn.shown.append(("book", remembered, None))
                     continue
-                done, result = use(log, {"function": {"name": c["name"], "arguments": c["arguments"]}}, waking)
+                done, result = use(log, {"function": c}, waking, draft_memory)
                 turn.events.append(log.add("result", after=turn.events[-1], id=c["id"], content=result))
                 if done and done[0] == "react":
                     turn.reactions.append(done[1:])
@@ -802,6 +817,10 @@ def jump(log):
     tidy(log)
     j.log.info(f"[ROCKY] #{log.channel} jumped to {len(log.events)} events")
     return True
+
+def refresh_if_cold(log, now):
+    if log.asked and (now - log.asked).total_seconds() > CACHE_HOURS * 3600:
+        tidy(log)  # the cache has gone, so this request is read in full anyway
 
 # What waits for the cache to be rebuilt anyway: <memories> as they are now, and deleted messages blanked, their
 # edits and <deleted> marks gone with them. Until then Rocky has seen what was said, and that it was deleted.
