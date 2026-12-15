@@ -3,11 +3,9 @@ Rocky as an agent: an LLM is Rocky, the channel is its conversation, and what it
 
 Each channel is an append-only log of events. People's messages, reactions and edits come in as user turns, written as
 XML with who, when and what they reply to. Rocky's turns are the assistant's: it thinks, then its text is its message,
-and its tool calls (react, remember, forget, note, bar, order, look, think_back) are kept with their results. Nothing in
-the log is rewritten, so every request starts with the one before it and the model's prompt cache covers all but the
-newest events. A <memories> block before the log is a snapshot, rebuilt — and deleted messages blanked — only after a
-quiet stretch (tidy): at a jump, when the log outgrows LOG_TOKENS and its oldest half goes, at a warm-up, or after
-CACHE_HOURS without a request.
+and its tool calls are kept with their results, except that recall excerpts only go to the turn that asked.
+At a jump, posted text moves to the channel archive (rocky_history). The <memories> snapshot is rebuilt and
+deleted messages blanked after a quiet stretch (tidy): at a jump, a warm-up, or after CACHE_HOURS without a request.
 
 A channel Rocky has taken a turn in lately has its cache kept warm: before it lapses, a request that reads the log up
 to where the last one ended resets its hour (warm), so the next turn after a quiet hour isn't read in full.
@@ -32,6 +30,7 @@ from types import SimpleNamespace
 from PIL import Image
 
 import rocky_book
+import rocky_history
 
 j = None
 
@@ -128,7 +127,7 @@ TOOLS = [
             "what": {"type": "string", "description": "What to remember, written as Grace would tell it in his story: a sentence with its names and the words it would use, like \"Rocky shows me the workshop on his ship, the Blip-A\""}}}},
 ]
 # Calls whose result it needs before it speaks: what it wrote alongside one isn't posted
-WAIT_FOR = {"bar", "order", "look", "think_back"}
+WAIT_FOR = {"recall", "bar", "order", "look", "think_back"}
 
 
 # The bar: a pub with a menu and hours, in TIMEZONE. Some days it doesn't open, and some days a drink has run out —
@@ -237,6 +236,7 @@ class Log:
     keep: bool = True                          # saved in LOG_DIR — not one for a single answer (apart)
     bot_name: str = None                       # its name at its last turn, in the system prompt: a warm-up's is the same
     warmed: list = field(default_factory=list) # what each warm-up since its last turn cost, for that turn's Stats
+    archive: dict = field(default_factory=dict)
     synced_at: datetime = None                 # latest timestamp loaded from disk, so post-restart sync stops there
 
     def message(self, author, text, at, to_bot=False, reply_to=None, uid=None, discord_id=None, you_said=None,
@@ -356,12 +356,14 @@ def picture_block(url):  # a data: URL, as shrunk() makes them
 # those 34 were refused with "Invalid `signature` in `thinking` block" on either of the owner's keys, and a request
 # with any of them fails — why, nobody found (not the workspace, the model, the route, the summary or the turn's text).
 # until: the last event to show — a turn's requests see the log as it was when it began, and what it's done since
-def render(log, bot_name, cache=True, until=None, draft_prompt=""):
+def render(log, bot_name, cache=True, until=None, draft_prompt="", recalls=None):
     book = rocky_book.available()
     system = j.rocky_prompt(bot_name) + HARNESS.format(
         channel=log.channel, timezone=j.TIMEZONE.key, bot=bot_name, bar=BAR, think_back=", to think back" if book else "",
         book_tool=BOOK_TOOL if book else "", memory_tools=MEMORY_TOOLS.format(bot=bot_name) if log.space else "",
         memories=MEMORIES if log.space else NO_MEMORIES)
+    if log.space and log.archive:
+        system += "\n\n" + rocky_history.GUIDE
     mark = lambda text: [{"type": "text", "text": text, **({"cache_control": CACHE} if cache else {})}]
     messages = []
     if log.space:
@@ -391,6 +393,8 @@ def render(log, bot_name, cache=True, until=None, draft_prompt=""):
             messages.append({"role": "assistant", "content": content})
         elif e["type"] == "result":
             result = {"type": "tool_result", "tool_use_id": e["id"], "content": e["content"]}
+            if recalls and i >= current and e["id"] in recalls:
+                result["content"] = recalls[e["id"]]
             if e.get("pictures"):
                 result["content"] = [{"type": "text", "text": e["content"]}, *map(picture_block, e["pictures"])]
             if messages[-1]["role"] == "user":  # after the turn's other results: a result always follows its turn
@@ -595,11 +599,45 @@ def said(content, bot_name):
     text = j.clean_llm(content or "", bot_name)
     return "" if not re.search(r"\w", text) or re.fullmatch(r"[(\[*].*[)\]*]", text) else text
 
+async def recall(log, what):
+    # Messages may have changed while Rocky was offline. Never answer from the local index alone.
+    if not j.bot.user:  # Offline replays cannot verify whether an excerpt is still visible.
+        return "Earlier messages unavailable."
+    channel = j.bot.get_channel(log.channel_id) or j.bot.get_partial_messageable(log.channel_id)
+    keys = await asyncio.to_thread(rocky_history.matches, log.archive.copy(), what)
+    found = {}
+    for key in keys:
+        try:
+            m = await channel.fetch_message(int(key))
+        except j.discord.NotFound:
+            log.archive.pop(key, None)
+            changed(log)
+            continue
+        except (j.discord.HTTPException, j.aiohttp.ClientError, asyncio.TimeoutError):
+            continue
+        if key not in log.archive:
+            continue
+        if j.no_context(m) or not (text := j.message_text(m)):
+            del log.archive[key]
+            changed(log)
+            continue
+        line = f"{m.author.display_name}: {text}"
+        if line != log.archive[key]:
+            log.archive[key] = line
+            changed(log)
+        found[key] = (m.created_at, line)
+    return "\n".join(html.escape(f"{when(at):%Y-%m-%d %H:%M} {line[:500]}", quote=False)
+                     for key, (at, line) in found.items() if log.archive.get(key) == line) or "No earlier messages found."
+
+
 def tools_for(log):
     left = set() if log.space else set(MEMORY_CALLS)
     if not rocky_book.available():
         left.add("think_back")
-    return [t for t in TOOLS if t["name"] not in left]
+    tools = [t for t in TOOLS if t["name"] not in left]
+    if log.space and log.archive:
+        tools.append(rocky_history.RECALL)
+    return tools
 
 def mark_wake(log, waking, turn):
     # A message edited to be to it woke it with that edit, which is marked, not the message as it was first sent:
@@ -648,12 +686,13 @@ async def take_turn(log, waking, bot_name="rocky", typing=None, draft_memory=Non
     # Put before, the next turn's request ended with Rocky's, and Haiku 5.5 refused it (no prefill)
     began = log.events[-1]
     reacted = None  # whether its last response only reacted — none yet
+    recalls = {}
     try:
         for _ in range(1 + FOLLOW_UPS):
             seen = turn.events[-1] if turn.events else began
             # no typing while it decides, nor after a reaction: it may say nothing
             async with typing() if typing and reacted is False else contextlib.nullcontext():
-                request = render(log, bot_name, until=seen, draft_prompt=draft_prompt)
+                request = render(log, bot_name, until=seen, draft_prompt=draft_prompt, recalls=recalls)
                 if request["messages"][-1]["role"] == "assistant":
                     request["messages"].append(your_turn())
                 response = await j.llm_message(MAX_TOKENS, **request, tools=tools_for(log), **THINKING)
@@ -679,6 +718,16 @@ async def take_turn(log, waking, bot_name="rocky", typing=None, draft_memory=Non
                     turn.events.append(log.add("result", after=turn.events[-1], id=c["id"], content=result, on=on,
                                                pictures=found))
                     turn.shown.append(("look", on, len(found)))
+                    continue
+                if c["name"] == "recall" and log.space and log.archive:
+                    # Only the follow-up request sees the excerpts, never the saved result or later turns.
+                    try:
+                        async with asyncio.timeout(5):
+                            recalls[c["id"]] = await recall(log, call_input(c["arguments"]).get("what"))
+                    except TimeoutError:
+                        recalls[c["id"]] = "Earlier messages unavailable."
+                    turn.events.append(log.add("result", after=turn.events[-1], id=c["id"],
+                                               content="Searched earlier messages."))
                     continue
                 if c["name"] == "think_back":
                     result, remembered = await think_back(c["arguments"])
@@ -724,6 +773,8 @@ def jump(log):
     cut = next((i for i in range(len(log.events) // 2, len(log.events)) if log.events[i]["type"] == "message"), None)
     if cut is None:
         return False
+    if log.keep and log.space:
+        rocky_history.archive(log, cut)
     log.events[:] = log.events[cut:]
     kept = {e["n"] for e in log.events if e["type"] == "message"}
     log.ids = {i: n for i, n in log.ids.items() if n == "you" or n in kept}
@@ -834,7 +885,7 @@ def save_log(log):
     log_saves.pop(log.channel_id, None)
     saved = {"channel": log.channel, "space": log.space, "next_n": log.next_n, "ids": log.ids, "shown": log.shown,
              "seeded": log.seeded, "asked": plain(log.asked), "code": log.code, "bot_name": log.bot_name,
-             "warmed": log.warmed,
+             "warmed": log.warmed, "archive": log.archive,
              "events": [{k: plain(v) for k, v in e.items()} for e in log.events]}
     j.write_json(LOG_DIR / f"{log.channel_id}.json", saved)
 
@@ -865,6 +916,7 @@ def log_for(channel, memories=True):
         saved = json.loads((LOG_DIR / f"{channel.id}.json").read_text())
         log.next_n, log.ids, log.shown, log.seeded = saved["next_n"], saved["ids"], saved["shown"], saved["seeded"]
         log.space = saved.get("space", log.space)
+        log.archive = saved.get("archive", {}) if log.space else {}
         if not getattr(channel, "name", None):  # only its id: a thread's log, found by its first message
             log.channel = saved.get("channel", log.channel)
         log.asked = saved.get("asked") and datetime.fromisoformat(saved["asked"])
@@ -999,7 +1051,21 @@ def reacted(channel_id, message_id, emoji, author, added=True, uid=None):
 # into a !nocontext question is its thread's alone, as it would have been sent.
 def edited(m, to_bot=False):
     for log in logs_with(m.channel.id, m.id):
-        if not isinstance(n := log.ids.get(str(m.id)), int) or log.channel_id == m.channel.id and j.no_context(m):
+        if str(m.id) in log.archive:
+            if not j.no_context(m) and (text := j.message_text(m)):
+                log.archive[str(m.id)] = f"{m.author.display_name}: {text}"
+            else:
+                del log.archive[str(m.id)]
+            changed(log)
+            continue
+        if not isinstance(n := log.ids.get(str(m.id)), int):
+            continue
+        if log.channel_id == m.channel.id and j.no_context(m):
+            for e in log.events:
+                if e["type"] == "message" and e["n"] == n:
+                    e["deleted"] = True
+                    changed(log)
+                    break
             continue
         text = j.message_text(m)
         last = next((e["text"] for e in reversed(log.events)
@@ -1031,9 +1097,15 @@ def reacts_to(call, n):
 # A message deleted: marked now, and blanked at the next tidy
 def deleted(channel_id, message_id):
     for log in logs_with(channel_id, message_id):
+        if log.archive.pop(str(message_id), None) is not None:
+            changed(log)
+            continue
         if (on := log.ids.get(str(message_id))) is None:
             continue
         if on == "you":
+            for e in log.events:
+                if e["type"] == "rocky" and (e.get("id") == message_id or message_id in e.get("more_ids", [])):
+                    e["deleted"] = True
             log.add("deleted", on="you", you_said=log.rocky_text(message_id))
         else:
             message = next((e for e in log.events if e["type"] == "message" and e["n"] == on), None)
