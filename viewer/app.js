@@ -36,9 +36,10 @@ function args(call) {
   try { return JSON.parse(call.arguments || "{}"); } catch { return {raw: call.arguments}; }
 }
 
-// Its thinking as it came back: reasoning_details, in whichever shapes the provider sent
+// Its thinking blocks: native Anthropic ("thinking"/"redacted_thinking") and older OpenRouter ("text"/"reasoning.encrypted")
 function thinking(details) {
-  return (details || []).map(d => d.text || d.summary || (d.type === "reasoning.encrypted" ? "(encrypted)" : ""))
+  return (details || []).map(d => d.thinking || d.text || d.summary ||
+    ((d.type === "redacted_thinking" || d.type === "reasoning.encrypted") ? "(encrypted)" : ""))
     .filter(Boolean).join("\n\n").trim();
 }
 
@@ -189,7 +190,6 @@ function turnsView(data, log) {
         el("time", {datetime: t.at, title: stamp(t.at), text: `${day(t.at)} ${time(t.at)}`}),
         el("b", {text: t.author}), el("span", {class: "quote", text: t.message})),
       rocky.length ? rocky.map((e, k) => rockyTurn({...e, at: e.at && e.at.replace(" ", "T")}, turnCtx, k === 0 ? t : null, `t${t.at}:${k}`))
-        // A turn from before its events were logged: what it said or did, and kept
         : el("div", {}, el("p", {class: "dim", text: t.reply ? `said: ${t.reply}` : t.reaction ? `reacted ${t.reaction}` : "(no events recorded for this turn)"}),
           (t.memory_kept || []).map(k => el("div", {class: "kept", text: `${k[0]} [${k[1]}] ${k[2] ?? ""}`})), metrics(t)));
   });

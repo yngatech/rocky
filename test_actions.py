@@ -7,7 +7,6 @@ Discord and the Messages API faked and the bot's logs in a temporary directory.
 import asyncio
 import io
 import json
-from collections import defaultdict
 import tempfile
 import unittest
 from pathlib import Path
@@ -52,8 +51,7 @@ class AnsweringTests(unittest.IsolatedAsyncioTestCase):
         patch_all(self, [(j, "LOG_DIR", Path(here.name) / "logs"), (j, "STATUS_PATH", Path(here.name) / "status.json"),
                          (j, "STATUS_CHANNEL", self.discord.channels["diary"].id), (j, "STATUS_EVERY", 180),
                          (j, "has_credit", True), (j, "ADMINS", {500}), (j.bot, "is_owner", AsyncMock(return_value=False)),
-                         (j, "channel_history", defaultdict(list)), (j, "history_loaded", {}), (j, "taken", {}),
-                         (j, "heard", False), (j, "tried_at", None), (j, "status", None), (j, "status_turn", 0),
+                         (j, "tried_at", None), (j, "status", None), (j, "status_turn", 0),
                          (j, "recent_statuses", []), (j, "gen_lock", asyncio.Lock())])
 
     async def message(self, text, *replies):
@@ -268,14 +266,13 @@ class AnsweringTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("api_calls", turns[broke.id])
         self.assertEqual((turns[ran_out.id]["reply_id"], turns[broke.id]["reply_id"]), (gif[0].id, gif_again[0].id))
 
-        # Its thinking is kept in the log as it always was, and goes back unaltered, first in its turn, in the request
-        # after its calls — and not in the next turn's, as through OpenRouter
+        # Its thinking is kept natively and goes back unaltered, first in its turn, in the request after its calls
+        # — and not in the next turn's
         rh.flush()
         saved = json.loads((rh.LOG_DIR / f"{plain.channel.id}.json").read_text())
         thought, = [e for e in saved["events"] if e.get("reasoning")]
-        self.assertEqual(thought["reasoning"], [{"type": "reasoning.text", "text": "seven, they said",
-                                                 "signature": "synthetic-signature", "format": "anthropic-claude-v1",
-                                                 "index": 0}])
+        self.assertEqual(thought["reasoning"], [{"type": "thinking", "thinking": "seven, they said",
+                                                 "signature": "synthetic-signature"}])
         first, follow_up = self.bar_sent
         thinking = lambda request: [(i, b) for m in request["messages"] if m["role"] == "assistant"
                                     for i, b in enumerate(m["content"]) if b["type"] == "thinking"]
@@ -301,12 +298,6 @@ class AnsweringTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({int(k) for k, v in saved["ids"].items() if v == "you"},
                          {m.id for m in plain_reply + remembered_reply + secret_reply + parts})
         self.assertEqual(rh.logs[long.channel.id].rocky_text(parts[1].id), LONG)  # a reaction to either part is to it
-        # and so does the channel's history, without the lines under a reply
-        history = {e["id"]: (e.get("reply"), e.get("reply_id")) for e in j.channel_history[long.channel.id]}
-        self.assertEqual((history[remembered.id], history[secret.id], history[long.id]),
-                         (("Biscuit. Good name.", remembered_reply[0].id),
-                          ("Rocky pick number. Secret. Bar closed until four, sad sad sad.", secret_reply[0].id),
-                          (LONG, parts[0].id)))
         self.assertEqual(rh.memory("400")["facts"][0]["fact"], "has a cat called Biscuit")
 
         # After a reaction it sees that it reacted, and can say something too, or nothing. A turn that only reacts is
@@ -338,8 +329,7 @@ class AnsweringTests(unittest.IsolatedAsyncioTestCase):
         # the lines under them don't, so it never reads them as its own words
         rh.logs.clear()
         (rh.LOG_DIR / f"{plain.channel.id}.json").unlink()
-        j.channel_history.clear()
-        j.history_loaded.clear()
+        j.synced_channels.clear()
         j.has_credit = True
         with claude(answer("Rocky not say.")) as api:
             await j.on_message(self.discord.say("bot-spam", "pip", "what did you pick?"))
@@ -385,8 +375,7 @@ class AnsweringTests(unittest.IsolatedAsyncioTestCase):
         rh.flush()
         rh.logs.clear()
         (rh.LOG_DIR / f"{asked.channel.id}.json").unlink()
-        j.channel_history.clear()
-        j.history_loaded.clear()
+        j.synced_channels.clear()
         with claude(answer("Pinch.")) as api:
             await j.on_message(self.discord.say("bot-spam", "pip", "who mends the nets?"))
         sent = json.dumps(api.call_args.kwargs["messages"], ensure_ascii=False)
@@ -406,14 +395,8 @@ class AnsweringTests(unittest.IsolatedAsyncioTestCase):
     async def test_the_actions_explain_what_was_posted(self):
         answered, status = await self.conversation()
         (plain, [reply]), (_, [with_actions]), (_, [secret]), (_, [first, second]), (_, [gif]), (_, [gif_again]) = answered
-        # and a turn logged before Context kept the request, with the log as text
-        old = self.discord.post(plain.channel, "Old answer.", self.discord.me)
-        with open(j.LOG_DIR / f"{old.created_at:%Y-%m-%d}.jsonl", "a") as f:
-            f.write(json.dumps({"at": old.created_at.isoformat(), "channel_id": old.channel.id, "message_id": 1,
-                                "reply": "Old answer.", "reply_id": old.id, "llm_model": j.LLM_MODEL,
-                                "transcript": "<memories>\n[1] pip: likes soup\n</memories>\n<message id=\"1\" from=\"pip\">hi</message>\nrocky: Old answer."}) + "\n")
         targets = {"plain reply": reply, "message that woke it": plain, "reply with action lines": with_actions,
-                   "reply after a note and the bar": secret, "old answer": old,
+                   "reply after a note and the bar": secret,
                    "long reply's first part": first, "its second part": second, "status": status,
                    "out-of-credit gif": gif, "gif while still out of credit": gif_again}
         answers = {}  # (Context, Stats, Diagnostics) for each: (text, embed, attached files)
@@ -471,9 +454,6 @@ class AnsweringTests(unittest.IsolatedAsyncioTestCase):
         embed, labels, file = context("status")
         self.assertEqual([label.split(" · ")[0] for label in labels], ["**system**", "**user**", "**assistant**"])
         self.assertIn("I feel granite is best rock.", embed["description"])
-        # An old trace's log as text, as Context showed it then, but for what Rocky remembers
-        self.assertEqual(context("old answer")[0]["description"],
-                         '```\n<message id="1" from="pip">hi</message>\nrocky: Old answer.\n```')
 
         self.assertEqual(fields("plain reply", 1)["Model"], j.LLM_MODEL)
         self.assertEqual(answers["message that woke it"], answers["plain reply"])
