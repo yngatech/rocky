@@ -37,7 +37,7 @@ class StatusUpdateTests(unittest.IsolatedAsyncioTestCase):
         mood = "I feel pasta, question?"
         self.assertEqual(j.status.name, mood)
         self.assertEqual(api.call_count, 1)  # one request: nothing judges it
-        self.assertEqual(api.call_args.kwargs["thinking"], {"type": "disabled"})
+        self.assertEqual(api.call_args.kwargs["thinking"], {"type": "between_tools"})
         self.assertNotIn("output_config", api.call_args.kwargs)
         self.saved.assert_called_once()
         self.assertEqual(self.saved.call_args.args[:2], (mood, 0))
@@ -45,7 +45,7 @@ class StatusUpdateTests(unittest.IsolatedAsyncioTestCase):
         self.posted.assert_awaited_once_with(mood)
         t = self.written.call_args.args[0]
         self.assertEqual((t["status"], t["llm"], t["requests"]), (mood, "rocky", 1))
-        self.assertAlmostEqual(t["cost"], (2_000 * .10 + 9 * .50) / 1e6)
+        self.assertAlmostEqual(t["cost"], (2_000 * 2 + 9 * 10) / 1e6)
         self.assertEqual([c["purpose"] for c in t["api_calls"]], ["status"])
         ask = j.context_text(t["context"])
         self.assertLess(ask.index(self.recent[0]), ask.index(self.recent[-1]))

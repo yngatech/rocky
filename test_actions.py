@@ -20,7 +20,7 @@ import rocky_harness as rh
 
 LONG = ("Granite is hard and old and it holds up mountains. " * 50).strip()  # past Discord's 2000 characters
 OUT_OF_CREDIT = api_error(402, "billing_error", "There's an issue with your billing.")
-TURN = (1000 * .10 + 8000 * .01 + 20 * .50) / 1e6  # what a request answer() makes costs: 1,000 in, 8,000 read, 20 out
+TURN = (1000 * 2 + 8000 * .10 + 20 * 10) / 1e6  # what a request answer() makes costs: 1,000 in, 8,000 read, 20 out
 # A made-up book, for think_back, laid out as the novel's text is: a heading a chapter, a paragraph a line
 STORY = """Contents
 
@@ -276,7 +276,7 @@ class AnsweringTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([t.get("message_id") for t in lines],
                          [plain.id, remembered.id, secret.id, long.id, None, ran_out.id, broke.id])
         turns = {t.get("message_id"): t for t in lines}
-        cold = (10 * .10 + 8990 * .20 + 20 * .50) / 1e6  # the first: all of it written to the cache, for an hour
+        cold = (10 * 2 + 8990 * 4 + 20 * 10) / 1e6  # the first: all of it written to the cache, for an hour
         for m, posted, requests, cost in ((plain, plain_reply, 1, cold), (remembered, remembered_reply, 2, 2 * TURN),
                                           (secret, secret_reply, 2, 2 * TURN), (long, parts, 1, TURN)):
             t = turns[m.id]
