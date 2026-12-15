@@ -102,10 +102,9 @@ class AnsweringTests(unittest.IsolatedAsyncioTestCase):
                                                                       ("remember", {"about": "fern", "fact": "has a cat"})]))
         channel.fetch_message.assert_awaited_once_with(m.id)
         chat = j.text_of(api.await_args_list[0].kwargs["messages"][-1]["content"])
-        self.assertIn("my cat sleeps in the box [photo]", chat)
         self.assertNotIn("private question", chat)
         self.assertNotIn("woke_you", chat)
-        self.assertIn("Chime in", chat)
+        self.assertTrue(chat.endswith("my cat sleeps in the box [photo]</message>"))
         self.assertEqual(api.await_args.kwargs["messages"][-1]["content"][0]["content"][1]["type"], "image")
         self.assertEqual(draft["content"], "Box is best bed.\n-# 👀 looked at the picture\n-# 🧠 remembered: fern has a cat")
         self.assertIn(f"/{channel.id}/{m.id}", draft["embed"].description)
@@ -169,8 +168,12 @@ class AnsweringTests(unittest.IsolatedAsyncioTestCase):
         refused, api = await self.nudge(answer("No."), user=501)
         self.assertIn("admins", refused["content"])
         api.assert_not_awaited()
-        await self.message("hi", answer("Hi."))
-        draft, _ = await self.nudge(answer("Pie.", [("remember", {"about": "pip", "fact": "likes pie"})]))
+        await self.message("hi", answer("Hi.", thinking=[("synthetic", "old-signature")]))
+        draft, api = await self.nudge(answer("Pie.", [("remember", {"about": "pip", "fact": "likes pie"})]))
+        # Rocky spoke last. Start a new turn without carrying his previous thinking into it.
+        messages = api.await_args.kwargs["messages"]
+        self.assertEqual([b["type"] for b in messages[-2]["content"]], ["text"])
+        self.assertEqual(messages[-1], rh.your_turn())
         with claude(answer("Soup.", [("remember", {"about": "pip", "fact": "likes soup"})])):
             await j.on_message(self.discord.say("diary", "pip", "I like soup"))
         click = self.nudge_interaction()

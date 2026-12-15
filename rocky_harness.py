@@ -387,10 +387,6 @@ def people_turn(events, clock):
         elif e["type"] == "deleted":
             on = f'your message: {snippet(e.get("you_said") or "")}' if e["on"] == "you" else e["on"]
             lines.append(f'<deleted id="{attr(on)}"/>')
-        elif e["type"] == "nudge":
-            lines.append("(Chime in on your own. Nobody called you. Your friends already know what happened. "
-                         "Skip the recap and their names. Add one new thought to the latest chat, funny if it "
-                         "comes naturally. One short line. Don't mention this cue.)")
         elif e["type"] == "update":
             lines.append(f'<update>{html.escape(e["subject"], quote=False)}</update>')
     return "\n".join(lines)
@@ -426,7 +422,7 @@ def call_input(arguments):
         return {}
     return args if isinstance(args, dict) else {}
 
-# Before the turn's first response, when it came after one of Rocky's messages from outside a turn (a status): a
+# Before the turn's first response, when Rocky spoke last (a status, or a nudge after his own reply): a
 # request can't end with Rocky's (Haiku 5.5 takes it as a prefill, and refuses it). Not a str, so the cache mark stays
 # on people's turn.
 def your_turn():
@@ -486,7 +482,7 @@ def render(log, bot_name, cache=True, until=None):
                 messages[-1]["content"].append(result)
             else:
                 messages.append({"role": "user", "content": [result]})
-        else:
+        elif e["type"] != "nudge":  # marks a new turn for thinking above, without adding a message
             pending.append(e)
     flush()
     # The last of people's turns: the end of the request, or, in the request after a tool call, where the one before
@@ -736,7 +732,7 @@ async def take_turn(log, waking, bot_name="rocky", typing=None, draft_memory=Non
             # no typing while it decides, nor after a reaction: it may say nothing
             async with typing() if typing and reacted is False else contextlib.nullcontext():
                 request = render(log, bot_name, until=seen)
-                if request["messages"][-1]["role"] == "assistant":  # one of its messages from outside a turn came last
+                if request["messages"][-1]["role"] == "assistant":
                     request["messages"].append(your_turn())
                 response = await j.llm_message(MAX_TOKENS, **request, tools=tools_for(log), **THINKING)
             if response is None:
