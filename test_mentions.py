@@ -354,8 +354,18 @@ class KeepWarmTests(_BotCase):
 
     async def test_quiet_channel_kept_warm_and_blanks_deletes_and_reports_stats(self):
         with claude(self.api):
+            self.now = self.T - timedelta(days=5)
+            await j.on_message(self.discord.say("bot-spam", "pip", "hello", created_at=self.now))
+            self.now = self.T - timedelta(hours=5, minutes=1)
+            await j.on_message(self.discord.say("bot-spam", "pip", "hello again", created_at=self.now))
+            await self.minutes(1)
+            await j.on_message(self.discord.say("bot-spam", "pip", "hello", created_at=self.now))
+            await self.minutes(300)
+            self.assertEqual(len(self.warm_ups()), 3)
+            self.requests.clear()
             chatter = self.discord.say("bot-spam", "kettle", "the toaster is on fire", ping=False,
                                        created_at=self.T - timedelta(minutes=5))
+            await j.on_message(chatter)
             m = self.discord.say("bot-spam", "pip", "which rock is best", created_at=self.now)
             await j.on_message(m)
             (_, turn), = self.requests
@@ -365,27 +375,27 @@ class KeepWarmTests(_BotCase):
             log = rh.logs[self.channel.id]
             events, facts = copy.deepcopy(log.events), copy.deepcopy(rh.memories)
 
-            await self.minutes(48)
+            await self.minutes(54)
             self.assertEqual(self.warm_ups(), [])
             await self.minutes(1)
             (when, warm), = self.warm_ups()
-            self.assertEqual(when, self.T + timedelta(minutes=50))
+            self.assertEqual(when, self.T + timedelta(minutes=56))
             self.assertTrue(self.same_request(warm, turn))
             self.assertEqual((log.events, rh.memories), (events, facts))
 
             # Held back during gen_lock and out-of-credit
             async with j.gen_lock:
-                await self.minutes(50)
+                await self.minutes(56)
             self.assertEqual(len(self.warm_ups()), 1)
             await self.minutes(1)
             with patch.object(j, "has_credit", False):
-                await self.minutes(50)
+                await self.minutes(56)
             self.assertEqual(len(self.warm_ups()), 2)
             await self.minutes(1)
 
             # Deleted message blanked at next warm-up
             await j.on_raw_message_delete(SimpleNamespace(channel_id=self.channel.id, message_id=chatter.id))
-            await self.minutes(50)
+            await self.minutes(56)
             blanked = self.warm_ups()[-1][1]
             blanked_text = "\n".join(j.text_of(x["content"]) for x in blanked["messages"])
             self.assertNotIn("toaster", blanked_text)
@@ -395,6 +405,7 @@ class KeepWarmTests(_BotCase):
             await self.minutes((self.T + timedelta(hours=rh.KEEP_WARM_HOURS + 2) - self.now) // timedelta(minutes=1))
             times = [w for w, _ in self.requests]
             self.assertLess(max(b - a for a, b in zip(times, times[1:])), timedelta(hours=1))
+            self.assertGreater(times[-1], self.T + timedelta(hours=24))
             self.assertLess(times[-1], self.T + timedelta(hours=rh.KEEP_WARM_HOURS))
             warmed = len(self.warm_ups())
 
@@ -406,14 +417,30 @@ class KeepWarmTests(_BotCase):
         traces = [json.loads(line) for path in sorted((self.dir / "logs").glob("*.jsonl"))
                   for line in path.read_text().splitlines()]
         warm = [t for t in traces if t.get("warm")]
-        self.assertEqual(len(warm), warmed)
+        self.assertEqual(len(warm), warmed + 3)
         self.assertEqual({(t["channel_id"], t["cost"], t["api_calls"][0]["purpose"]) for t in warm},
                          {(self.channel.id, self.WARM_COST, "warm")})
-        self.assertEqual(len([t for t in traces if t.get("llm") == "rocky" and not t.get("warm")]), 2)
+        self.assertEqual(len([t for t in traces if t.get("llm") == "rocky" and not t.get("warm")]), 5)
         latest = j.find_trace(self.channel.id, self.discord.answer(again)[0], lambda t: t.get("reply"))
         self.assertEqual(latest["warm_ups"], warmed)
         kept = next(f for f in j.stats_response(latest).fields if f.name == "Kept warm")
         self.assertEqual(kept.value, f"{warmed} warm-ups since the turn before · {j.money(self.WARM_COST * warmed)}")
+
+    async def test_staggered_channels_all_refresh_before_expiry(self):
+        with claude(self.api):
+            for i in range(11):
+                if i == 2:
+                    await self.minutes(1)
+                channel = self.discord.channel(400 + i, f"room-{i}")
+                await j.on_message(self.discord.say(channel, "pip", "hello", created_at=self.now))
+            turns = self.requests.copy()
+            self.now += timedelta(seconds=59)
+            await self.minutes(60)
+        warm = self.warm_ups()
+        self.assertEqual(len(warm), len(turns))
+        for (when, body), (asked, turn) in zip(warm, turns):
+            self.assertTrue(self.same_request(body, turn))
+            self.assertLess(when - asked, timedelta(minutes=57))
 
     async def test_after_restart_warms_active_channels_without_blocking_replies(self):
         with claude(self.api):
@@ -426,7 +453,7 @@ class KeepWarmTests(_BotCase):
             self.now = self.T + timedelta(minutes=30)
             rh.flush()
             rh.logs.clear()
-            await self.minutes(19)
+            await self.minutes(24)
             release, self.holding = asyncio.Event(), asyncio.Event()
             self.held = release
             tick = asyncio.create_task(self.minutes(1))
@@ -439,7 +466,7 @@ class KeepWarmTests(_BotCase):
             await tick
             await self.minutes(10)
             warm_ups = self.warm_ups()
-        self.assertEqual([w - self.T for w, _ in warm_ups], [timedelta(minutes=50), timedelta(minutes=51)])
+        self.assertEqual([w - self.T for w, _ in warm_ups], [timedelta(minutes=55), timedelta(minutes=56)])
         self.assertEqual(sorted(name for _, body in warm_ups for name in turns if self.same_request(body, turns[name])),
                          ["bot-spam", "garden"])
 
