@@ -55,9 +55,8 @@ class RenderTests(_Case):
         self.log.add("reaction", on="you", you_said="Soup good.", emoji="😂", author="moss")
         self.log.add("edit", on=1, text="anyone up??")
         request = rh.render(self.log, "rocky")
-        system, (memories, first, rocky, second) = request["system"], request["messages"]
+        system, (first, rocky, second) = request["system"], request["messages"]
         self.assertEqual(system[0]["cache_control"], rh.CACHE)
-        self.assertEqual(memories["content"][0]["text"], "<memories>\nNothing yet.\n</memories>")
         self.assertEqual(first["content"], '<day>Mon 12 Oct</day>\n<message id="1" from="kettle" at="18:00">anyone up?</message>\n'
                                            '<message id="2" from="pip" at="18:01" to="you" woke_you="yes">rocky &lt;3 soup?</message>')
         self.assertEqual(rocky, {"role": "assistant", "content": [{"type": "text", "text": "Soup good."}]})
@@ -77,16 +76,14 @@ class RenderTests(_Case):
         self.log.add("result", id="c1", content="Remembered as [1].")
         follow_up = rh.render(self.log, "rocky")
         # Cache mark stays on people's turn during tool follow-ups
-        self.assertEqual(follow_up["messages"][1], before["messages"][1])
-        self.assertEqual(follow_up["messages"][1]["content"][0]["cache_control"], rh.CACHE)
+        self.assertEqual(follow_up["messages"][0], before["messages"][0])
+        self.assertEqual(follow_up["messages"][0]["content"][0]["cache_control"], rh.CACHE)
         self.assertEqual(follow_up["messages"][-1]["content"][0]["type"], "tool_result")
         self.said("kettle", "rocky hi", 1, to_bot=True)["woke"] = True
         after = rh.render(self.log, "rocky")
         self.assertEqual(after["system"], before["system"])
         texts = lambda request: [j.text_of(m["content"]) for m in request["messages"]]
         self.assertEqual(texts(after)[:len(before["messages"])], texts(before))
-        self.log.reorganise()
-        self.assertIn("[1] pip: likes soup", j.text_of(rh.render(self.log, "rocky")["messages"][0]["content"]))
 
     def test_only_the_turn_in_progress_sends_its_thinking(self):
         kept = lambda n: [{"type": "thinking", "thinking": f"summary {n}", "signature": f"signature-{n}"}]
@@ -96,8 +93,8 @@ class RenderTests(_Case):
         self.log.add("rocky", text="", calls=[{"id": "c1", "name": "bar", "arguments": "{}"}], reasoning=kept(2))
         self.log.add("result", id="c1", content="Closed for the night.")
         follow_up = rh.render(self.log, "rocky")
-        self.assertEqual(self.thinking(follow_up), [(4, 0)])
-        self.assertEqual(follow_up["messages"][4]["content"][0], kept(2)[0])
+        self.assertEqual(self.thinking(follow_up), [(3, 0)])
+        self.assertEqual(follow_up["messages"][3]["content"][0], kept(2)[0])
         self.log.add("rocky", text="Bar shut.", calls=[])
         self.said("pip", "rocky ok", 2, to_bot=True)["woke"] = True
         self.assertEqual(self.thinking(rh.render(self.log, "rocky")), [])
@@ -114,19 +111,20 @@ class RenderTests(_Case):
         self.log.add("rocky", text="", calls=[])
         self.said("pip", "rocky hi", 1, to_bot=True)
         messages = rh.render(self.log, "rocky")["messages"]
-        self.assertEqual([m["role"] for m in messages], ["user", "user", "assistant", "user", "user"])
-        self.assertEqual(messages[2]["content"], [{"type": "tool_use", "id": "c1", "name": "react", "input": {}}])
+        self.assertEqual([m["role"] for m in messages], ["user", "assistant", "user", "user"])
+        self.assertEqual(messages[1]["content"], [{"type": "tool_use", "id": "c1", "name": "react", "input": {}}])
 
-    def test_memories_scope_and_memoryless_log(self):
+    async def test_memories_scope_and_memoryless_log(self):
         self.remember_soup()
-        other = rh.Log("general", "400", 301)
-        other.reorganise()
-        self.assertIn("pip: likes soup", rh.memories_text(other))
-        self.assertNotIn("soup", rh.memories_text(rh.Log("dm", "dm-5", 5)))
+        for space, expected in [("400", True), ("dm-5", False)]:
+            other = rh.Log("general", space, 301)
+            q = other.message("pip", "lunch?", T0, to_bot=True)
+            with patch.object(j, "llm_message", AsyncMock(return_value=answer("Hi."))) as llm:
+                await rh.take_turn(other, q)
+            self.assertEqual("pip: likes soup" in json.dumps(llm.call_args.kwargs["messages"]), expected)
 
         log = rh.Log("favourite rock?", None, 900)
         log.message("pip", "favourite rock?", T0, to_bot=True)["woke"] = True
-        log.reorganise()
         request = rh.render(log, "rocky")
         (first,) = request["messages"]
         self.assertIn(rh.NO_MEMORIES, request["system"][0]["text"])
@@ -521,7 +519,7 @@ class KeepingTests(_Case):
         tidied = "\n".join(j.text_of(m.get("content")) for m in rh.render(self.log, "rocky")["messages"])
         self.assertNotIn("hunter", tidied.lower().replace("hunter. is name", ""))
         self.assertIn('<message id="1" from="pip" at="18:00" deleted="yes"/>', tidied)
-        self.assertIn("[1] pip: likes soup", tidied)
+        self.assertNotIn("likes soup", tidied)
 
         big = rh.Log("bot-spam", "400", 300)
         for i in range(40):

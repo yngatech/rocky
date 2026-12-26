@@ -80,6 +80,38 @@ class AnsweringTests(unittest.IsolatedAsyncioTestCase):
     def traces(self):
         return [json.loads(line) for path in sorted(j.LOG_DIR.glob("*.jsonl")) for line in path.read_text().splitlines()]
 
+    async def test_shared_facts_change_outside_the_cached_chat(self):
+        await self.message("Hello", answer("Hi."))
+        channel = self.discord.channels["bot-spam"]
+        warm = rh.warm_request(rh.log_for(channel))
+        with claude(answer("OK.", [("remember", {"about": "pip", "fact": "likes soup"})])):
+            await j.on_message(self.discord.say("diary", "pip", "Please remember I like soup."))
+        rh.flush()
+        rh.logs.clear()
+        rh.memories.clear()
+        rh.memories_loaded = False
+        log = rh.log_for(channel)
+        self.assertEqual(rh.warm_request(log), warm)
+
+        await self.message("Lunch?", answer(calls=[("bar", {})]), answer("No food here."))
+        first, follow_up = [r["messages"] for r in self.sent]
+        self.assertEqual(follow_up[:len(first)], first)
+        chat, facts = first[-1]["content"]
+        self.assertIn("cache_control", chat)
+        self.assertNotIn("cache_control", facts)
+        self.assertIn("[1] pip: likes soup", facts["text"])
+        self.assertNotIn("likes soup", json.dumps(self.traces()[-1]["context"]))
+        warm = rh.warm_request(log)
+        self.assertEqual(warm["messages"], [*first[:-1], {"role": "user", "content": [chat]}])
+        self.assertNotIn("likes soup", json.dumps(warm))
+
+        with claude(answer("OK.", [("forget", {"number": 1})])):
+            await j.on_message(self.discord.say("diary", "pip", "Forget my lunch."))
+        self.assertEqual(rh.warm_request(log), warm)
+        await self.message("Lunch again?", answer("No."))
+        self.assertNotIn("likes soup", json.dumps(self.sent))
+        self.assertIn("Lunch?", json.dumps(self.sent))
+
     async def test_nudge_is_private_until_sent_and_preserves_the_conversation(self):
         channel = self.discord.channels["bot-spam"]
         channel.typing = Mock(side_effect=AssertionError("typing while drafting"))
@@ -99,7 +131,7 @@ class AnsweringTests(unittest.IsolatedAsyncioTestCase):
                                           answer("Box is best bed.", [("react", {"emoji": "📦"}),
                                                                       ("remember", {"about": "fern", "fact": "has a cat"})]))
         channel.fetch_message.assert_awaited_once_with(m.id)
-        chat = j.text_of(api.await_args_list[0].kwargs["messages"][-1]["content"])
+        chat = api.await_args_list[0].kwargs["messages"][-1]["content"][0]["text"]
         self.assertNotIn("private question", chat)
         self.assertNotIn("woke_you", chat)
         self.assertTrue(chat.endswith("my cat sleeps in the box [photo]</message>"))
@@ -138,11 +170,16 @@ class AnsweringTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum("Box is best bed." in j.text_of(m["content"]) for m in messages), 1)
 
     async def test_nudge_prompt_guides_only_this_draft_even_after_a_tool_call(self):
-        await self.message("tea?", answer("Tea good."))
+        await self.message("tea?", answer("Tea good.", [("remember", {"about": "pip", "fact": "likes tea"})]))
+        with claude(answer("OK.", [("forget", {"number": 1})])):
+            await j.on_message(self.discord.say("diary", "pip", "Forget the tea."))
         prompt = "keep it short"
         draft, api = await self.nudge(answer(calls=[("bar", {})]), answer("No tea."), prompt=prompt)
         first, follow_up = [call.kwargs["messages"] for call in api.await_args_list]
         self.assertIn(prompt, j.text_of(first[-1]["content"]))
+        self.assertIn("Remembered as [1]", json.dumps(first[:-1]))
+        self.assertNotIn("<memories>", json.dumps(first[:-1]))
+        self.assertIn("No current facts.", first[-1]["content"][-1]["text"])
         self.assertEqual(follow_up[:len(first)], first)
         self.assertEqual(json.dumps(follow_up).count(prompt), 1)
         await draft["view"].send.callback(self.nudge_interaction())
@@ -157,7 +194,8 @@ class AnsweringTests(unittest.IsolatedAsyncioTestCase):
             if hint.strip():
                 self.assertEqual(json.dumps(messages).count(hint), 1)
             else:
-                self.assertEqual(messages[-1], rh.your_turn())
+                self.assertEqual(messages[-1]["content"][0], rh.your_turn()["content"][0])
+            self.assertIn("No current facts.", messages[-1]["content"][-1]["text"])
             await next_draft["view"].cancel.callback(self.nudge_interaction())
         self.assertNotIn("ask about the price", json.dumps(self.traces()))
 
@@ -195,7 +233,8 @@ class AnsweringTests(unittest.IsolatedAsyncioTestCase):
         # Rocky spoke last. Start a new turn without carrying his previous thinking into it.
         messages = api.await_args.kwargs["messages"]
         self.assertEqual([b["type"] for b in messages[-2]["content"]], ["text"])
-        self.assertEqual(messages[-1], rh.your_turn())
+        self.assertEqual(messages[-1]["content"][0], rh.your_turn()["content"][0])
+        self.assertIn("No current facts.", messages[-1]["content"][-1]["text"])
         with claude(answer("Soup.", [("remember", {"about": "pip", "fact": "likes soup"})])):
             await j.on_message(self.discord.say("diary", "pip", "I like soup"))
         click = self.nudge_interaction()
@@ -445,7 +484,7 @@ class AnsweringTests(unittest.IsolatedAsyncioTestCase):
             return embed, labels, files.get("context.txt", b"").decode()
         embed, labels, file = context("plain reply")
         self.assertRegex(labels[0], r"^\*\*system\*\* · [\d,]+ characters, not shown · cache breakpoint$")
-        self.assertEqual(labels[1:], ["**user** · <memories>: 0 facts, not shown · cache breakpoint",
+        self.assertEqual(labels[1:], ["**user** · <memories>: 0 facts, not shown",
                                       "**user** · cache breakpoint", "**assistant**", "**↳ calls react**",
                                       "**tool** · react's result"])
         self.assertIn('woke_you="yes">@Rocky which rock is best</message>\n```', embed["description"])

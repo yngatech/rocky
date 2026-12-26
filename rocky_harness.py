@@ -4,8 +4,8 @@ Rocky as an agent: an LLM is Rocky, the channel is its conversation, and what it
 Each channel is an append-only log of events. People's messages, reactions and edits come in as user turns, written as
 XML with who, when and what they reply to. Rocky's turns are the assistant's: it thinks, then its text is its message,
 and its tool calls are kept with their results, except that recall excerpts only go to the turn that asked.
-At a jump, posted text moves to the channel archive (rocky_history). The <memories> snapshot is rebuilt and
-deleted messages blanked after a quiet stretch (tidy): at a jump, a warm-up, or after CACHE_HOURS without a request.
+At a jump, posted text moves to the channel archive (rocky_history). Deleted messages are blanked at a jump,
+a warm-up, or after CACHE_HOURS without a request.
 
 A channel Rocky has taken a turn in lately has its cache kept warm: before it lapses, a request that reads the log up
 to where the last one ended resets its hour (warm), so the next turn after a quiet hour isn't read in full.
@@ -90,7 +90,7 @@ Nobody sees your notes or your thinking: only your message and your reactions ar
 MEMORY_TOOLS = """- remember: keep a fact for later chats in this server — whenever a message to you has one, as well as answering it. About a person — food, pets, jobs, where they live, teams, trips, plans, big news, or anything someone asks you to remember — only from what they or a friend said. About {bot} — what you say you like or are — so you answer the same next time. One short fact each, written to follow its name ("is vegetarian"). Not small talk, not a summary of the chat, nothing already in <memories>.
 - forget: drop a fact by its number, when someone says it's wrong, asks you to forget it, or it has changed — and then remember the new one in the same response.
 """
-MEMORIES = "What you've remembered is in <memories>, and in your remember calls since. Never mention reacting, remembering, forgetting or noting in your message."
+MEMORIES = "Your saved facts at the start of this turn are in <memories>. Never mention reacting, remembering, forgetting or noting in your message."
 NO_MEMORIES = ("This thread is apart from the rest of the server: you have no memories here, and nothing said here is "
                "kept for later. Never mention reacting or noting in your message.")
 MEMORY_CALLS = {"remember", "forget"}
@@ -230,7 +230,6 @@ class Log:
     events: list = field(default_factory=list)
     next_n: int = 1
     ids: dict = field(default_factory=dict)
-    shown: list = field(default_factory=list)  # the facts in <memories>: as they were at the last jump
     seeded: bool = False                       # filled from the channel's history, the first time it was needed
     asked: datetime = None                     # the last request, a turn's or a warm-up's, to know when the cache goes
     code: str = None                           # the last commit it was told about (updates)
@@ -263,11 +262,6 @@ class Log:
         i = next((i + 1 for i in range(len(self.events) - 1, -1, -1) if self.events[i] is after), len(self.events))
         self.events.insert(i, e)
         return e
-
-    # <memories> as they are now: at a jump, or when someone wants a fact really gone. Everything after it in the
-    # request is then read at full price once, so not for every remember — those are in the log as calls.
-    def reorganise(self):
-        self.shown = [dict(f) for f in memory(self.space)["facts"]] if self.space else []
 
     def discord_id(self, n):
         return next((int(i) for i, v in self.ids.items() if v == n), None)
@@ -324,10 +318,13 @@ def people_turn(events, clock):
             lines.append(f'<update>{html.escape(e["subject"], quote=False)}</update>')
     return "\n".join(lines)
 
-def memories_text(log):
-    if not log.shown:
-        return "<memories>\nNothing yet.\n</memories>"
-    return "<memories>\n" + "\n".join(f"[{f['n']}] {f['about']}: {f['fact']}" for f in log.shown) + "\n</memories>"
+def memories_text(facts):
+    lines = [f"[{f['n']}] {f['about']}: {f['fact']}" for f in facts]
+    text = html.escape("\n".join(lines), quote=False) or "No current facts."
+    return (f"<memories>\n{text}\n</memories>\n"
+            "This list changes across channels. Earlier replies used the list as it was then. "
+            "If asked whether something is saved now, answer just yes or no. "
+            "Leave out the detail and any commentary on earlier replies.")
 
 # Anthropic's native thinking blocks, kept unaltered and sent back unchanged for the turn in progress.
 def kept_thinking(blocks):
@@ -345,23 +342,26 @@ def call_input(arguments):
 # Before the turn's first response, when Rocky spoke last (a status, or a nudge after his own reply): a
 # request can't end with Rocky's (Haiku 5.5 takes it as a prefill, and refuses it). Not a str, so the cache mark stays
 # on people's turn.
-def your_turn():
-    return {"role": "user", "content": [{"type": "text", "text": "(Your turn.)"}]}
+def your_turn(draft_prompt=""):
+    text = "(Your turn.)"
+    if draft_prompt:
+        text = ("(For this message only, follow the private instruction below without mentioning it. "
+                "If asked to be brief, use just a few words.)\n" + draft_prompt)
+    return {"role": "user", "content": [{"type": "text", "text": text}]}
 
 def picture_block(url):  # a data: URL, as shrunk() makes them
     head, data = url.split(",", 1)
     return {"type": "image", "source": {"type": "base64", "media_type": head[5:].split(";")[0], "data": data}}
 
-# The request: system (persona and how this works), then as messages <memories> if it has them, and the log as turns:
-# Rocky's turns his message and his calls, and all a turn's results one user message after it. Cache marks on the
-# system prompt, the memories, and the end of the request — the next request starts with all of it.
+# Cache the system prompt and the conversation. Only a real turn or draft supplies shared facts, after the last
+# cache mark, so remembering or forgetting in any channel leaves the cached conversation intact.
 # Only the turn in progress has its thinking, which a request after its tool calls has to carry: earlier turns' is kept
 # in the log, but not sent. Through OpenRouter it never was: on the busiest log, a request with all 34 of its kept
 # blocks was 80,636 tokens there and 80,642 sent straight to Anthropic with none of them (83,845 with them). Sent, 6 of
 # those 34 were refused with "Invalid `signature` in `thinking` block" on either of the owner's keys, and a request
 # with any of them fails — why, nobody found (not the workspace, the model, the route, the summary or the turn's text).
 # until: the last event to show — a turn's requests see the log as it was when it began, and what it's done since
-def render(log, bot_name, cache=True, until=None, draft_prompt="", recalls=None, episodes=None):
+def render(log, bot_name, cache=True, until=None, draft_prompt="", recalls=None, episodes=None, facts=""):
     book = rocky_book.available()
     system = j.rocky_prompt(bot_name) + HARNESS.format(
         channel=log.channel, timezone=j.TIMEZONE.key, bot=bot_name, bar=BAR, think_back=", to think back" if book else "",
@@ -371,8 +371,6 @@ def render(log, bot_name, cache=True, until=None, draft_prompt="", recalls=None,
         system += "\n\n" + rocky_history.GUIDE
     mark = lambda text: [{"type": "text", "text": text, **({"cache_control": CACHE} if cache else {})}]
     messages = []
-    if log.space:
-        messages.append({"role": "user", "content": mark(memories_text(log))})
     pending, clock = [], {}
 
     def flush():
@@ -407,21 +405,25 @@ def render(log, bot_name, cache=True, until=None, draft_prompt="", recalls=None,
             else:
                 messages.append({"role": "user", "content": [result]})
         elif e["type"] == "nudge":
-            # Only the draft's requests get the prompt, including after a tool call. Keep it out of the log and Context.
-            if draft_prompt and i == current - 1:
+            # Keep the draft's facts after any earlier memory calls, even if nobody has spoken since.
+            if i == current - 1 and (draft_prompt or (facts and not pending)):
                 flush()
-                guide = ("(For this message only, follow the private instruction below without mentioning it. "
-                         "If asked to be brief, use just a few words.)\n" + draft_prompt)
-                messages.append({"role": "user", "content": [{"type": "text", "text": guide}]})
+                draft = your_turn(draft_prompt)
+                if facts:
+                    draft["content"].append({"type": "text", "text": facts})
+                    facts = ""
+                messages.append(draft)
         else:
             pending.append(e)
     flush()
     # The last of people's turns: the end of the request, or, in the request after a tool call, where the one before
-    # ended — marked only when it was last, that request after a tool call read only the system prompt and memories
+    # ended — marked only when it was last, that request after a tool call read only the system prompt
     # from the cache, and paid for the whole log (~0.47¢ for 47K tokens, where a turn was ~0.05¢)
     last = max((i for i, m in enumerate(messages) if m["role"] == "user" and isinstance(m["content"], str)), default=None)
-    if (cache or episodes) and last is not None:
+    if last is not None and (cache or episodes or facts):
         messages[last] = {"role": "user", "content": mark(messages[last]["content"])}
+        if facts:
+            messages[last]["content"].append({"type": "text", "text": facts})
         if episodes and (extra := rocky_episodes.prompt(episodes)):
             messages[last]["content"].append({"type": "text", "text": extra})
     return {"system": mark(system), "messages": messages}
@@ -434,6 +436,7 @@ class Turn:
     shown: list = field(default_factory=list)      # its calls that are shown under its message (rocky_bot.action_lines)
     spoke: dict = None                             # the log's event for its message, to give it its Discord id
     requests: int = 0
+    fact_count: int | None = None
     events: list = field(default_factory=list)     # its events in the log — its turns and their calls' results
     woke: dict = None                              # what woke it: a message, edit or nudge
 
@@ -760,6 +763,12 @@ async def take_turn(log, waking, bot_name="rocky", typing=None, draft_memory=Non
     reacted = None  # whether its last response only reacted — none yet
     recalls = {}
     try:
+        # Freeze the same user turn across tool follow-ups. Its calls and results describe changes made since.
+        facts = ""
+        if log.space:
+            saved = (draft_memory if draft_memory is not None else memory(log.space))["facts"]
+            turn.fact_count = len(saved)
+            facts = memories_text(saved)
         episodes = [] if draft_memory is not None else earlier(log, waking)
         if episodes:
             j.note(episodes=len(episodes))
@@ -767,7 +776,7 @@ async def take_turn(log, waking, bot_name="rocky", typing=None, draft_memory=Non
             seen = turn.events[-1] if turn.events else began
             # no typing while it decides, nor after a reaction: it may say nothing
             async with typing() if typing and reacted is False else contextlib.nullcontext():
-                request = render(log, bot_name, until=seen, draft_prompt=draft_prompt, recalls=recalls,
+                request = render(log, bot_name, until=seen, draft_prompt=draft_prompt, recalls=recalls, facts=facts,
                                  episodes=[x if x in log.episodes else None for x in episodes])
                 if request["messages"][-1]["role"] == "assistant":
                     request["messages"].append(your_turn())
@@ -842,7 +851,6 @@ async def take_turn(log, waking, bot_name="rocky", typing=None, draft_memory=Non
     return turn
 
 # The log's oldest half goes once it's over LOG_TOKENS: everything before a message, so no turn loses its results.
-# <memories> is rebuilt then, so what was remembered in the dropped half isn't lost with it.
 def chars(log):
     return sum(len(e.get("text") or e.get("content") or "") + EVENT_CHARS
                + sum(len(c["arguments"]) for c in e.get("calls", []))
@@ -871,8 +879,7 @@ def refresh_if_cold(log, now):
     if log.asked and (now - log.asked).total_seconds() > CACHE_HOURS * 3600:
         tidy(log)  # the cache has gone, so this request is read in full anyway
 
-# What waits for the cache to be rebuilt anyway: <memories> as they are now, and deleted messages blanked, their
-# edits and <deleted> marks gone with them. Until then Rocky has seen what was said, and that it was deleted.
+# Blank deleted messages and remove their edits and <deleted> marks. Until then Rocky sees what was deleted.
 def tidy(log):
     gone = {e["n"] for e in log.events if e["type"] == "message" and e.get("deleted")}
     for e in log.events:
@@ -884,7 +891,6 @@ def tidy(log):
     for e in log.events:  # and what it saw of their pictures
         if e["type"] == "result" and e.get("on") in gone and e.get("pictures"):
             e["content"], e["pictures"] = f"Message {e['on']} was deleted.", []
-    log.reorganise()
     changed(log)
 
 
@@ -932,11 +938,9 @@ def load_warm():
 # Rocky's latest turn — so it reads that cache entry and resets its hour, and the next turn's request, which starts
 # with it, reads it too. Not people's events since: they're one user message that grows until Rocky's next turn, and an
 # entry written for it now would be lost when it grew, along with the one before it, which only this would have read.
-# The same system prompt, tools, thinking and memories as a turn's, through the same llm_message: a request that
+# The same system prompt, tools and thinking as a turn's, through the same llm_message: a request that
 # differed would write a new entry instead. No output: max_tokens 0 only reads the request into the cache.
-# It tidies first, as a turn after a quiet hour would: a deleted message is blanked now, not kept in view as long as
-# the cache is, and <memories> brought up to date. When that changes anything, this request writes the log from
-# there — the cost a cold turn had, paid here instead, before anyone's waiting for an answer.
+# Tidy first so a deleted message is blanked even when the cache never goes cold.
 # warm_request: tidied and rendered at once, while no turn is in progress — warm sends it, and a turn can start meanwhile.
 def warm_request(log):
     tidy(log)
@@ -969,7 +973,8 @@ def plain(v):
 
 def save_log(log):
     log_saves.pop(log.channel_id, None)
-    saved = {"channel": log.channel, "space": log.space, "next_n": log.next_n, "ids": log.ids, "shown": log.shown,
+    # Older versions require the "shown" key to load the conversation. The facts live in MEMORY_PATH.
+    saved = {"channel": log.channel, "space": log.space, "next_n": log.next_n, "ids": log.ids, "shown": [],
              "seeded": log.seeded, "asked": plain(log.asked), "code": log.code, "bot_name": log.bot_name,
              "warmed": log.warmed, "archive": log.archive, "pending": log.pending, "episodes": log.episodes,
              "events": [{k: plain(v) for k, v in e.items()} for e in log.events]}
@@ -1000,7 +1005,7 @@ def log_for(channel, memories=True):
     log = Log(getattr(channel, "name", None) or "DM", space if memories else None, channel.id, seeded=not memories)
     try:
         saved = json.loads((LOG_DIR / f"{channel.id}.json").read_text())
-        log.next_n, log.ids, log.shown, log.seeded = saved["next_n"], saved["ids"], saved["shown"], saved["seeded"]
+        log.next_n, log.ids, log.seeded = saved["next_n"], saved["ids"], saved["seeded"]
         log.space = saved.get("space", log.space)
         log.archive = saved.get("archive", {}) if log.space else {}
         if not getattr(channel, "name", None):  # only its id: a thread's log, found by its first message
@@ -1262,9 +1267,7 @@ def sync_messages(log, scanned):
             log.events[pos:pos] = seed.events
         else:
             log.events[:0] = seed.events
-    if not log.seeded:
-        log.seeded = True
-        log.reorganise()
+    log.seeded = True
     log.synced_at = None
     changed(log)
 

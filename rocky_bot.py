@@ -1060,7 +1060,7 @@ def request_items(system, messages):
 def request_record(items, turn, memories=None):
     messages = list(items)
     if memories is not None:
-        messages[1] = {"role": "user", "facts": memories} | ({"cached": True} if messages[1].get("cached") else {})
+        messages.insert(1, {"role": "user", "facts": memories})
     head = 1 + (memories is not None)
     end = max(head, len(messages) - turn)
     kept = messages[max(head, end - max(CONTEXT_KEPT - (len(messages) - end), 0)):end]
@@ -1405,7 +1405,7 @@ def action_lines(shown):
 def record_turn(chat, turn, bot_name):
     # its last request and what it answered, before a jump can drop any of it
     sent = request_items(**rh.render(chat, bot_name, until=turn.events[-1] if turn.events else turn.woke))
-    note(context=request_record(sent, 1 + len(turn.events), len(chat.shown) if chat.space else None))
+    note(context=request_record(sent, 1 + len(turn.events), turn.fact_count))
     note(llm="rocky", llm_model=LLM_MODEL,
          llm_messages=sum(e["type"] == "message" for e in chat.events), harness_requests=turn.requests,
          memory_kept=[list(k) for k in turn.kept],
