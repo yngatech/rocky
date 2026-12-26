@@ -170,11 +170,16 @@ class AnsweringTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum("Box is best bed." in j.text_of(m["content"]) for m in messages), 1)
 
     async def test_nudge_prompt_guides_only_this_draft_even_after_a_tool_call(self):
-        await self.message("tea?", answer("Tea good."))
+        await self.message("tea?", answer("Tea good.", [("remember", {"about": "pip", "fact": "likes tea"})]))
+        with claude(answer("OK.", [("forget", {"number": 1})])):
+            await j.on_message(self.discord.say("diary", "pip", "Forget the tea."))
         prompt = "keep it short"
         draft, api = await self.nudge(answer(calls=[("bar", {})]), answer("No tea."), prompt=prompt)
         first, follow_up = [call.kwargs["messages"] for call in api.await_args_list]
         self.assertIn(prompt, j.text_of(first[-1]["content"]))
+        self.assertIn("Remembered as [1]", json.dumps(first[:-1]))
+        self.assertNotIn("<memories>", json.dumps(first[:-1]))
+        self.assertIn("No current facts.", first[-1]["content"][-1]["text"])
         self.assertEqual(follow_up[:len(first)], first)
         self.assertEqual(json.dumps(follow_up).count(prompt), 1)
         await draft["view"].send.callback(self.nudge_interaction())
@@ -189,7 +194,8 @@ class AnsweringTests(unittest.IsolatedAsyncioTestCase):
             if hint.strip():
                 self.assertEqual(json.dumps(messages).count(hint), 1)
             else:
-                self.assertEqual(messages[-1], rh.your_turn())
+                self.assertEqual(messages[-1]["content"][0], rh.your_turn()["content"][0])
+            self.assertIn("No current facts.", messages[-1]["content"][-1]["text"])
             await next_draft["view"].cancel.callback(self.nudge_interaction())
         self.assertNotIn("ask about the price", json.dumps(self.traces()))
 
@@ -227,7 +233,8 @@ class AnsweringTests(unittest.IsolatedAsyncioTestCase):
         # Rocky spoke last. Start a new turn without carrying his previous thinking into it.
         messages = api.await_args.kwargs["messages"]
         self.assertEqual([b["type"] for b in messages[-2]["content"]], ["text"])
-        self.assertEqual(messages[-1], rh.your_turn())
+        self.assertEqual(messages[-1]["content"][0], rh.your_turn()["content"][0])
+        self.assertIn("No current facts.", messages[-1]["content"][-1]["text"])
         with claude(answer("Soup.", [("remember", {"about": "pip", "fact": "likes soup"})])):
             await j.on_message(self.discord.say("diary", "pip", "I like soup"))
         click = self.nudge_interaction()

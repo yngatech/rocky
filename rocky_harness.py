@@ -342,8 +342,12 @@ def call_input(arguments):
 # Before the turn's first response, when Rocky spoke last (a status, or a nudge after his own reply): a
 # request can't end with Rocky's (Haiku 5.5 takes it as a prefill, and refuses it). Not a str, so the cache mark stays
 # on people's turn.
-def your_turn():
-    return {"role": "user", "content": [{"type": "text", "text": "(Your turn.)"}]}
+def your_turn(draft_prompt=""):
+    text = "(Your turn.)"
+    if draft_prompt:
+        text = ("(For this message only, follow the private instruction below without mentioning it. "
+                "If asked to be brief, use just a few words.)\n" + draft_prompt)
+    return {"role": "user", "content": [{"type": "text", "text": text}]}
 
 def picture_block(url):  # a data: URL, as shrunk() makes them
     head, data = url.split(",", 1)
@@ -401,12 +405,14 @@ def render(log, bot_name, cache=True, until=None, draft_prompt="", recalls=None,
             else:
                 messages.append({"role": "user", "content": [result]})
         elif e["type"] == "nudge":
-            # Only the draft's requests get the prompt, including after a tool call. Keep it out of the log and Context.
-            if draft_prompt and i == current - 1:
+            # Keep the draft's facts after any earlier memory calls, even if nobody has spoken since.
+            if i == current - 1 and (draft_prompt or (facts and not pending)):
                 flush()
-                guide = ("(For this message only, follow the private instruction below without mentioning it. "
-                         "If asked to be brief, use just a few words.)\n" + draft_prompt)
-                messages.append({"role": "user", "content": [{"type": "text", "text": guide}]})
+                draft = your_turn(draft_prompt)
+                if facts:
+                    draft["content"].append({"type": "text", "text": facts})
+                    facts = ""
+                messages.append(draft)
         else:
             pending.append(e)
     flush()
