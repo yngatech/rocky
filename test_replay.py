@@ -21,7 +21,7 @@ import rocky_replay
 
 CHANNEL = 300
 FACT = {"n": 1, "about": "kettle", "fact": "likes soup"}
-LOG = {"channel": "bot-spam", "space": "1", "next_n": 2, "ids": {}, "shown": [FACT], "seeded": True, "asked": None,
+LOG = {"channel": "bot-spam", "space": "1", "next_n": 2, "ids": {}, "shown": [FACT | {"fact": "likes toast"}], "seeded": True, "asked": None,
        "code": None, "events": [{"type": "message", "n": 1, "author": "kettle", "uid": None, "text": "soup tonight?",
                                  "at": "2026-10-12T18:00:00+00:00", "to_bot": False, "reply_to": None}]}
 MEMORIES = {"1": {"next": 2, "facts": [FACT]}}
@@ -58,7 +58,8 @@ class ReplayTests(unittest.IsolatedAsyncioTestCase):
             system, messages = call.kwargs["system"], call.kwargs["messages"]
             self.assertIn("Amaze, amaze, amaze!", j.text_of(system))  # the live rocky_lines
             self.assertIn("He has five legs\nand five hands.\n\nNo face.", j.text_of(system))  # and rocky_body
-            self.assertIn("kettle: likes soup", j.text_of(messages[0]["content"]))  # the live <memories>
+            self.assertNotIn("likes toast", json.dumps(messages))  # obsolete snapshot in the saved log
+            self.assertIn("kettle: likes soup", messages[-1]["content"][-1]["text"])
             text = j.text_of(messages[-1]["content"])
             self.assertIn("soup tonight?", text)
             self.assertEqual(text.count("rocky soup?"), 1)  # not the run before's message too

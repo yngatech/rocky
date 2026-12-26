@@ -364,7 +364,8 @@ class HistoryTests(_BotCase):
                 block = next(m["content"] for m in call.kwargs["messages"]
                              if "golden cup" in json.dumps(m["content"]))
                 self.assertIn("cache_control", block[0])
-                self.assertNotIn("cache_control", block[1])
+                self.assertIn("golden cup", block[-1]["text"])
+                self.assertNotIn("cache_control", block[-1])
         self.assertNotIn("golden cup", json.dumps(log.events, default=str))
         for path in j.LOG_DIR.glob("*.jsonl"):
             self.assertNotIn("golden cup", path.read_text())
@@ -501,6 +502,10 @@ class KeepWarmTests(_BotCase):
         return [(when, body) for when, body in self.requests if body["max_tokens"] == 0]
 
     def same_request(self, warm, turn):
+        turn = copy.deepcopy(turn)
+        facts = turn["messages"][-1]["content"].pop()
+        self.assertTrue(facts["text"].startswith("<memories>"))
+        self.assertNotIn("cache_control", facts)
         return {k: v for k, v in warm.items() if k != "max_tokens"} == {k: v for k, v in turn.items() if k != "max_tokens"}
 
     async def test_quiet_channel_kept_warm_and_blanks_deletes_and_reports_stats(self):
