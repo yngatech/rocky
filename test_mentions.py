@@ -247,6 +247,100 @@ class ChannelLogAndEventsTests(_BotCase):
             self.assertEqual(api.await_count, 1)
 
 
+class OverheardTests(_BotCase):
+    def setUp(self):
+        super().setUp()
+        patch_all(self, [(j, "WAKE_CHANNELS", {self.channel.id}), (j, "CHATTER_WAIT", 0.01), (j, "last_said", {})])
+
+    def said(self):
+        return [m.content for m in self.channel.messages() if m.author is self.discord.me]
+
+    async def test_chatter_wakes_it_there_and_a_burst_is_one_turn(self):
+        with claude(answer("Is rock.")) as api:
+            await j.on_message(self.discord.say("bot-spam", "pip", "favourite snack?"))
+            await j.on_message(self.discord.say("garden", "pip", "hello"))
+            api.reset_mock()
+            await j.on_message(self.discord.say("garden", "pip", "what about crisps", ping=False))
+            await j.on_message(self.discord.say("bot-spam", "app", "build passed", ping=False, bot=True))
+            pin = self.discord.say("bot-spam", "pip", "", ping=False)
+            pin.is_system = lambda: True
+            await j.on_message(pin)
+            api.assert_not_awaited()
+            # The other channel's request is as it was: nothing about overhearing
+            self.assertNotIn("stay_quiet", str(rh.render(rh.logs[self.discord.channels["garden"].id], "Rocky")))
+
+            burst = [self.discord.say("bot-spam", "pip", text, ping=False) for text in ("what about crisps", "salted ones")]
+            await asyncio.gather(*map(j.on_message, burst))
+            self.assertEqual(api.await_count, 1)
+            request = api.await_args.kwargs
+            self.assertIn("stay_quiet", [t["name"] for t in request["tools"]])
+            sent = j.text_of(request["messages"][-1]["content"])
+            self.assertRegex(sent, r'at="[0-9:]+">what about crisps<')
+            self.assertRegex(sent, r'at="[0-9:]+" woke_you="yes">salted ones<')
+            self.assertEqual([m.content for m in self.discord.answer(burst[-1])], ["Is rock."])
+
+            # One to it doesn't wait, and has the chatter before it in view; a deleted one has no turn
+            api.reset_mock()
+            chatter = self.discord.say("bot-spam", "pip", "or nuts", ping=False)
+            await asyncio.gather(j.on_message(chatter), j.on_message(self.discord.say("bot-spam", "fern", "you like tea?")))
+            self.assertEqual(api.await_count, 1)
+            self.assertIn("or nuts", j.text_of(api.await_args.kwargs["messages"][-1]["content"]))
+            typo = self.discord.say("bot-spam", "pip", "or nust", ping=False)
+            await asyncio.gather(j.on_message(typo), j.on_raw_message_delete(
+                SimpleNamespace(channel_id=self.channel.id, message_id=typo.id)))
+            self.assertEqual(api.await_count, 1)
+
+    async def test_it_can_stay_quiet_and_isnt_asked_again_unless_an_edit_names_it(self):
+        rh.log_for(self.channel).seeded = True
+        for quiet in (answer("Say nothing.", calls=[("stay_quiet", {})]), answer()):  # said with the tool, or by saying nothing
+            with self.subTest(quiet=quiet.stop_reason):
+                aside = self.discord.say("bot-spam", "pip", "fern where are my keys", ping=False)
+                with claude(quiet) as api:
+                    await j.on_message(aside)
+                    self.assertEqual((api.await_count, self.said()), (1, []))
+                    # After a restart it's not taken for one it missed
+                    rh.flush()
+                    rh.logs.clear()
+                    j.taken.clear()
+                    j.synced_channels.clear()
+                    with patch.object(j, "DM_USERS", set()):
+                        await j.catch_up()
+                    self.assertEqual((api.await_count, self.said()), (1, []))
+        with claude(answer("Under couch.")) as api:
+            aside.content = "rocky where are my keys"
+            await j.on_raw_message_edit(SimpleNamespace(message=aside, cached_message=None))
+            self.assertEqual(self.said(), ["Under couch."])
+            # Its quiet turns are in the conversation, each after what it passed on
+            self.assertEqual([b["name"] for m in api.await_args.kwargs["messages"] if m["role"] == "assistant"
+                              for b in m["content"]], ["stay_quiet"] * 2)
+
+        # Never to someone talking to it: it's told to speak
+        with claude(answer(calls=[("stay_quiet", {})]), answer("Yes, still here.")) as api:
+            await j.on_message(self.discord.say("bot-spam", "pip", "rocky you there", ping=False))
+            self.assertEqual((api.await_count, self.said()[-1]), (2, "Yes, still here."))
+
+    async def test_chatter_missed_offline_wakes_it_but_one_to_it_comes_first(self):
+        asked = self.discord.say("bot-spam", "pip", "rocky soup?", ping=False)
+        chatter = self.discord.say("bot-spam", "fern", "I love soup", ping=False)
+        with patch.object(j, "DM_USERS", set()), patch.object(j, "respond", AsyncMock()) as respond:
+            await j.catch_up()
+            respond.assert_awaited_once_with(asked, caught_up=True)
+            del self.discord.messages[asked.id]
+            await j.catch_up()
+            respond.assert_awaited_with(chatter, caught_up=True)
+
+    async def test_nothing_is_posted_under_chatter_when_it_cant_answer(self):
+        with claude(RuntimeError("broken")), self.assertLogs(j.log, "ERROR"):
+            await j.on_message(self.discord.say("bot-spam", "pip", "nice weather", ping=False))
+        with patch.object(j, "has_credit", False), claude(answer("Hello.")) as api:
+            await j.on_message(self.discord.say("bot-spam", "pip", "nice weather again", ping=False))
+            await j.respond(self.discord.say("bot-spam", "pip", "and again", ping=False), caught_up=True)
+            api.assert_not_awaited()
+            self.assertEqual(self.said(), [])
+            await j.on_message(self.discord.say("bot-spam", "pip", "rocky?", ping=False))
+            self.assertEqual(len(self.said()), 1)
+
+
 class OutgoingMentionTests(_BotCase):
     async def test_mentions_and_reactor_pings_work_and_survive_restart(self):
         targets = j.mention_targets(

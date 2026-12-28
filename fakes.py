@@ -106,6 +106,9 @@ class Message(SimpleNamespace):
     clean_content = property(discord.Message.clean_content.function)
     raw_mentions = property(discord.Message.raw_mentions.function)
 
+    def is_system(self):
+        return False
+
 
 class Discord:
     """A server as discord.py hands it to the bot: its channels by name, people's messages in them (say), what the bot

@@ -39,7 +39,7 @@ class ReplayTests(unittest.IsolatedAsyncioTestCase):
         (self.live / "rocky_body.txt").write_text("# a comment\n\nHe has five legs\nand five hands.\n\nNo face.\n")
         isolate_rocky(self, d.name)  # put back after, as the replay points them at its copy
         patch_all(self, [(rh, "save_log", rh.save_log), (rh, "save_memories", rh.save_memories), (rh, "clock", rh.clock),
-                         (rh, "pictures", rh.pictures), (j, "ROCKY_LINES", []), (j, "ROCKY_BODY", []), (j, "client", j.client),
+                         (rh, "pictures", rh.pictures), (j, "ROCKY_LINES", []), (j, "ROCKY_BODY", []), (j, "WAKE_CHANNELS", set()), (j, "client", j.client),
                          (j, "TIMEZONE", j.ZoneInfo("UTC")), (rocky_replay, "live_dir", lambda: self.live)])
         self.before = {p: p.read_text() for p in self.live.rglob("*") if p.is_file()}
 
@@ -76,6 +76,12 @@ class ReplayTests(unittest.IsolatedAsyncioTestCase):
         text = j.text_of(llm.await_args.kwargs["messages"][-1]["content"])
         self.assertIn('from="fern"', text)
         self.assertEqual(text.count('woke_you="yes"'), 2)
+
+    async def test_an_overheard_message_wakes_it_but_isnt_to_it(self):
+        llm, _ = await self.run_main("--channel", str(CHANNEL), "--overheard", "with croutons")
+        self.assertRegex(j.text_of(llm.await_args.kwargs["messages"][-1]["content"]),
+                         r'from="pip" at="18:02" woke_you="yes">with croutons<')
+        self.assertIn("stay_quiet", [t["name"] for t in llm.await_args.kwargs["tools"]])
 
     async def test_it_needs_the_eval_key(self):
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
