@@ -22,12 +22,14 @@ ANTHROPIC_API_KEY=your_claude_api_key
 ANTHROPIC_API_KEY_EVAL=another_claude_api_key
 STATUS_CHANNEL_ID=channel_to_post_statuses_in
 STATUS_EVERY=1440
+WAKE_CHANNEL_IDS=channel_where_any_message_wakes_it
 TIMEZONE=Europe/London
 ```
 
 - `ANTHROPIC_API_KEY` is the bot's, and it won't start without one. `rocky_replay.py` uses `ANTHROPIC_API_KEY_EVAL`, and won't run without it rather than use the bot's. Make each in its own Claude Console workspace, so replays have their own usage, limits and cache, and can't use up the bot's rate limit.
 - `STATUS_CHANNEL_ID` (optional): each new status is also posted there (see Status).
 - `STATUS_EVERY` (optional, default 1440 minutes): how often a new status is made; `0` to turn statuses off.
+- `WAKE_CHANNEL_IDS` (optional, separated by commas): channels where anything a person says wakes the bot, not only messages to it (see Talking to it).
 - `TIMEZONE` (an IANA name, UTC if unset): the clock the times in Rocky's log and the bar's hours are on.
 
 Optional files next to `rocky_bot.py`, all gitignored. Lists are one entry per line, `#` for comments; restart the bot to pick up changes.
@@ -52,6 +54,8 @@ Ctrl-C (or SIGTERM) to the bot lets replies in progress finish: it stops taking 
 
 Tag the bot or its role, mention its name in plain text, or reply to one of its messages with the reply ping on. Plain names match the bot's server nickname, account display name or `rock`, what people call it (`NICKNAMES`), regardless of case, as a whole name, allowing extra repetitions of the final letter (`rocky`, `Rocky!`, `Rocky's`, `ROCKYYYYYYY` and `thanks rockkk` count; `rockyard` and `rocket` don't). A reply with the ping off is just chatter unless it tags or names the bot. Other bots' and apps' posts are seen as chatter and never trigger a reply.
 
+In the channels in `WAKE_CHANNEL_IDS`, chatter from people wakes it too, once nobody has said more for `CHATTER_WAIT` (10) seconds, so several messages in a row are one turn. It decides whether to answer, react or stay quiet. A message to it is still answered straight away, and always. The channel's threads aren't included. If it's out of credit or something breaks, it posts nothing under chatter.
+
 Editing a message within five minutes of sending it (`EDIT_WAKES`) so that it tags or names the bot wakes it as if it had been sent that way: it answers that message, once, and in its log the edit is what woke it. An edit to a message that was already to the bot or that it has reacted to (a typo fixed, Discord adding a link's preview), or to an older message, is only recorded.
 
 Put `!nocontext` in a message to the bot (`@rocky !nocontext what's your favourite colour?`) and it opens a thread on that message, named from it, and answers there with none of the channel's history in view. Every message in the thread is to the bot, no tag needed, and nothing said there reaches the channel's history, Rocky's log of it, or statuses. If the message is a Discord reply, what it replies to isn't shown. Rocky's log of the thread has no memories: no `<memories>` block, no `remember` or `forget`, and its prompt says nothing said there is kept. `!nocontext` again inside the thread just carries on. In a DM, or when the thread can't be opened, it answers that message on its own, with nothing before it.
@@ -75,7 +79,7 @@ These all read the last `LOG_DAYS` (7) of `logs/`, finding the message by its id
 Sonnet is Rocky, in every channel and DM. Each channel is Rocky's own conversation, kept by `rocky_harness.py` as an append-only log in `rocky_logs/` (gitignored).
 
 - **The log**: people's messages, reactions and edits come in as user turns, written as XML with who, when and what they reply to (`<message id="12" from="pip" at="18:01" to="you" woke_you="yes">…</message>`); Rocky's turns are the assistant's. It takes everything said in the channel, and after a restart what it missed is added at the end. A channel gets a log the first time Rocky is woken there, filled from its history back to half of `LOG_TOKENS` (`FILL`) or `FILL_SCAN` (3000) messages, leaving out `!nocontext` messages and reactions to the bot's old replies.
-- **Waking**: a tag, its name in plain text or a reply with the ping on wakes it. It thinks first (low effort), then what it writes is posted as its reply. Spoken to, it answers in words, and a question or a request always gets them.
+- **Waking**: a tag, its name in plain text or a reply with the ping on wakes it. It thinks first (low effort), then what it writes is posted as its reply. Spoken to, it answers in words, and a question or a request always gets them. In a `WAKE_CHANNEL_IDS` channel, a message that wasn't to it is marked `woke_you="yes"` without `to="you"`, and its prompt has a section (`OVERHEAR`) on telling whether it should answer.
 - **Tools**, called with its message or before it:
   - `react` puts an emoji on any message in the log: alongside its words, or on its own when words would add nothing. After reacting it can still speak, or say nothing and let the reaction answer.
   - `remember` keeps a short fact about someone, itself or a topic; `forget` drops one.
@@ -83,6 +87,7 @@ Sonnet is Rocky, in every channel and DM. Each channel is Rocky's own conversati
   - `look` shows it the pictures in a message: its images, its embeds' (a gif, a link preview) and its stickers, up to 4, fetched again from Discord and shrunk to 1024px. A moving picture (a gif, an animated WebP or PNG) is one picture of up to 9 of its frames, evenly through it from first to last, 3 to a row, and it's told they're moments of it in order: an attachment's, Klipy's (the picker's gifs, whose preview is the animated gif itself) and Tenor's (whose preview is a still, so the gif beside it is fetched instead). Only a gif's first ~50M pixels or 1000 frames are decoded, so a huge one is seen up to there. Until it looks, a picture is only its tag (`[photo]`, `[gif: …]`).
   - `think_back` finds the passages of the novel that best match what Rocky wants to remember (BM25 over 200-word passages), and gives him the best 3 as Grace's telling of what he lived. They stay in his log like a look's pictures, but Context shows only that he thought back.
   - `recall` searches older messages in this channel by keyword. Up to three matches and their neighboring messages go to the current turn. Context and the saved tool result omit the excerpts.
+  - `stay_quiet`, only in `WAKE_CHANNEL_IDS` channels, says nothing to what it overheard. The quiet turn is kept in the log, so it isn't asked about the same messages again, though an edit that names it still wakes it.
   - For `bar`, `order`, `look`, `recall` and `think_back`, what Rocky writes waits for the result, so it can't promise a pint the bar won't serve.
 - **Memories**: facts are kept in `rocky_memories.json` (gitignored), shared by a server's channels, each DM its own. Each reply or draft takes a snapshot of the current facts and sends it after the last cache marker, including on tool follow-ups. Changes reach every channel in that server on its next turn. Warm-ups skip the snapshot.
 - **Older conversations**: when a channel or DM log passes `LOG_TOKENS` (90K, estimated at 2.2 characters per token), its oldest half leaves the active conversation. The channel file keeps up to 4,096 older messages for local search, including text, speakers and Discord message IDs. It excludes `!nocontext` threads, notes, tool results, thinking and image data. Edits and deletions update this index when received. Changes missed while offline can leave stale text on disk, so Rocky fetches each excerpt from Discord and skips any he can't verify. Offline replays can't fetch excerpts. Forgetting a shared fact does not delete a chat message.
@@ -132,6 +137,7 @@ python rocky_replay.py --image dance.gif --chat "fern: [gif: dance]" "@rocky hi"
 python rocky_replay.py --at "2026-10-16 19:00" "rocky get us a beer"
 python rocky_replay.py --fresh "@rocky get me a stout"  # a short synthetic chat instead of the live log
 python rocky_replay.py "@rocky soup?" --with "fern: @rocky tea?"  # another to it, there before its turn
+python rocky_replay.py --overheard --chat "fern: @rocky tea?" "with milk"  # chatter, where anything said wakes it
 ```
 
 For an 80K-token log, the first replay on `ANTHROPIC_API_KEY_EVAL` costs about $0.32 to write the log to the eval workspace's cache. Each subsequent request costs about $0.008 to read that prefix, plus new input and output. Run replays one at a time because the first write counts towards Anthropic's input tokens per minute. Its output can quote the live log, so keep it local.

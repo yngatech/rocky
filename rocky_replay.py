@@ -10,6 +10,7 @@ calls and their results, its reactions, and what it said. Nothing is written bac
     python rocky_replay.py --image cat.png "@rocky what's this"  # sent with a picture, which look sees
     python rocky_replay.py --image dance.gif --chat "fern: [gif: dance]" "@rocky hi"  # the picture said in passing
     python rocky_replay.py "@rocky soup?" --with "fern: @rocky tea?"  # another to it, there before its turn
+    python rocky_replay.py --overheard --chat "fern: @rocky tea?" "with milk"  # chatter, where anything said wakes it
 
 Run on master and on your branch to compare. It reads the live checkout's files (where this checkout's .env links to,
 or this one's): its Rocky log, memories, rocky_lines.txt, rocky_body.txt and the book's passages (rocky_book.json).
@@ -76,7 +77,7 @@ def load(live, channel_id, fresh, at):
     return log, memories, at or last + timedelta(minutes=2)
 
 
-async def replay(base, memories, text, when, author, picture=None, also=(), chat=()):
+async def replay(base, memories, text, when, author, picture=None, also=(), chat=(), overheard=False):
     log = copy.deepcopy(base)
     rh.memories.clear()
     rh.memories.update(copy.deepcopy(memories))
@@ -85,7 +86,7 @@ async def replay(base, memories, text, when, author, picture=None, also=(), chat
     # One tag for its one picture, on the first --chat message if any — not a second when the message already has one
     # ("[gif: dancing cat]"), or it looks for that too
     said = [log.message(who, words, when - timedelta(seconds=30)) for who, words in chat]
-    said.append(log.message(author, text, when, to_bot=True))
+    said.append(log.message(author, text, when, to_bot=not overheard))
     if picture and not re.search(r"\[(photo|gif)\b", said[0]["text"]):
         said[0]["text"] += " [gif]" if picture[1] > 1 else " [photo]"
     sent = said[-1]
@@ -120,6 +121,8 @@ async def main():
                     help="another message to Rocky, a moment after, before its turn (repeatable)")
     ap.add_argument("--chat", action="append", default=[], metavar="AUTHOR: TEXT",
                     help="a message just before, not to Rocky (repeatable); --image's picture is on the first")
+    ap.add_argument("--overheard", action="store_true",
+                    help="the messages aren't to Rocky, in a channel where anything said wakes it (WAKE_CHANNEL_IDS)")
     args = ap.parse_args()
     messages = list(args.messages)
     if args.file:
@@ -146,6 +149,8 @@ async def main():
 
     live = live_dir()
     base, memories, when = load(live, channel, args.fresh, at)
+    if args.overheard:
+        j.WAKE_CHANNELS = j.WAKE_CHANNELS | {base.channel_id}
     print(f"{'fresh chat' if args.fresh else f'{live.name} log: {len(base.events)} events'}, "
           f"{len(j.ROCKY_LINES)} Rocky lines, {len(j.ROCKY_BODY)} body passages, "
           f"{'the book' if rocky_book.available() else 'no book'}, at {when:%a %d %b %H:%M}")
@@ -153,7 +158,7 @@ async def main():
     j.trace.set(spent)
     for text in messages:
         for i in range(args.runs):
-            turn, steps = await replay(base, memories, text, when, args.author, picture, also, chat)
+            turn, steps = await replay(base, memories, text, when, args.author, picture, also, chat, args.overheard)
             shown = "".join(f"\n    {l}" for l in j.action_lines(turn.shown))
             print(f"[{text}] #{i + 1} reqs={turn.requests} react={[e for _, e in turn.reactions]} said={turn.text!r}"
                   + "".join(f"\n    {s}" for s in steps) + shown, flush=True)

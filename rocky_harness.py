@@ -94,6 +94,12 @@ MEMORIES = "Your saved facts at the start of this turn are in <memories>. Never 
 NO_MEMORIES = ("This thread is apart from the rest of the server: you have no memories here, and nothing said here is "
                "kept for later. Never mention reacting or noting in your message.")
 MEMORY_CALLS = {"remember", "forget"}
+# After HARNESS in the channels where everything people say wakes it (rocky_bot.WAKE_CHANNELS)
+OVERHEAR = """In this channel you hear everything: any message can wake you, not only one to you. One with woke_you="yes" but no to="you" is something you overheard. Work out who it's for:
+- You. People here often carry on talking with you without tagging you: a follow-up to what you just said, an answer to your question, a word about you or your status. Answer it as you would any message to you.
+- Anyone, and you have something worth adding, like an answer or a joke. Join in, briefly, or just react.
+- Someone else, or nobody. Call stay_quiet and write nothing. Two people talking to each other don't need you in the middle, and neither does a "lol", a link, or someone remarking on their day to nobody in particular ("ugh, so tired"), however kind your answer would be. If you're not sure, stay quiet.
+Messages marked to="you" always get an answer in words, never stay_quiet. Never say that you're staying quiet, or that you overheard."""
 # The part of HARNESS for think_back — only with the book (rocky_book.available)
 BOOK_TOOL = """- think_back: remember something from your old life. Your story only covers part of it. When someone asks or tells you something about your past, your people or what you had, and your story and description don't settle it, think back and write nothing yet. Check even if you're sure you know, especially before telling someone they're wrong. Not for everyday chat or the bar. What comes back is Grace's telling of it: there "I" is Grace, and "Rocky" or "he" is you. It's what you lived, seen through your friend's eyes: answer from it as your own memory, in your own words: never quote it, not even a line someone says in it. Answer only what they asked, not everything it tells you. Don't remember what comes back: you can always think back again. How it all ended is still only for when they ask.
 """
@@ -127,6 +133,8 @@ TOOLS = [
         "input_schema": {"type": "object", "required": ["what"], "properties": {
             "what": {"type": "string", "description": "What to remember, written as Grace would tell it in his story: a sentence with its names and the words it would use, like \"Rocky shows me the workshop on his ship, the Blip-A\""}}}},
 ]
+STAY_QUIET = {"name": "stay_quiet", "description": "Say nothing this time, when what woke you wasn't for you.",
+              "input_schema": {"type": "object", "properties": {}}}
 # Calls whose result it needs before it speaks: what it wrote alongside one isn't posted
 WAIT_FOR = {"recall", "bar", "order", "look", "think_back"}
 
@@ -211,7 +219,8 @@ def memories_changed():
 
 # What happened in a channel, oldest first. Events are dicts with a "type" and "at":
 #   message:  {"n", "author", "uid", "text", "to_bot", "reply_to": n or "you", "you_said": that message of Rocky's,
-#              "older": {"author": a name or "you", "text"} when what it replies to isn't in the log, "woke": it woke Rocky}
+#              "older": {"author": a name or "you", "text"} when what it replies to isn't in the log, "woke": it woke Rocky,
+#              "passed": it wasn't to him, and he stayed quiet}
 #   reaction: {"on": n or "you", "you_said", "emoji", "author", "removed"}
 #   edit:     {"on": n, "text", "to_bot": it made the message one to Rocky, and woke him (rocky_bot), "woke"}
 #   deleted:  {"on": n or "you", "you_said"}  — and the message gets "deleted"; tidy() then blanks it ("gone")
@@ -292,7 +301,7 @@ def people_turn(events, clock):
             if (day := f"{when(e['at']):%a} {when(e['at']).day} {when(e['at']):%b}") != clock.get("day"):
                 clock["day"] = day
                 lines.append(f"<day>{day}</day>")
-            to = (' to="you" woke_you="yes"' if e.get("woke") else ' to="you"' if e["to_bot"] else "")
+            to = (' to="you"' if e["to_bot"] else "") + (' woke_you="yes"' if e.get("woke") else "")
             reply = ""
             if e["reply_to"] == "you":
                 reply = f' reply_to="your message: {attr(snippet(e.get("you_said") or ""))}"'
@@ -369,6 +378,8 @@ def render(log, bot_name, cache=True, until=None, draft_prompt="", recalls=None,
         memories=MEMORIES if log.space else NO_MEMORIES)
     if log.space and log.archive:
         system += "\n\n" + rocky_history.GUIDE
+    if overhears(log):
+        system += "\n\n" + OVERHEAR
     mark = lambda text: [{"type": "text", "text": text, **({"cache_control": CACHE} if cache else {})}]
     messages = []
     pending, clock = [], {}
@@ -439,6 +450,7 @@ class Turn:
     fact_count: int | None = None
     events: list = field(default_factory=list)     # its events in the log — its turns and their calls' results
     woke: dict = None                              # what woke it: a message, edit or nudge
+    quiet: bool = False                            # it chose to say nothing (stay_quiet), to what wasn't to it
 
 
 def use(log, call, waking, draft_memory=None):
@@ -705,6 +717,10 @@ async def verify_episodes(log, uid):
         verified.add(uid)
 
 
+# Whether everything people say there wakes it — not a !nocontext answer's log, which has the channel's id
+def overhears(log):
+    return bool(log.space) and log.channel_id in j.WAKE_CHANNELS
+
 def tools_for(log):
     left = set() if log.space else set(MEMORY_CALLS)
     if not rocky_book.available():
@@ -712,6 +728,8 @@ def tools_for(log):
     tools = [t for t in TOOLS if t["name"] not in left]
     if log.space and log.archive:
         tools.append(rocky_history.RECALL)
+    if overhears(log):
+        tools.append(STAY_QUIET)
     return tools
 
 def mark_wake(log, waking, turn):
@@ -750,6 +768,10 @@ async def take_turn(log, waking, bot_name="rocky", typing=None, draft_memory=Non
         turn.woke = log.add("nudge")
     elif not mark_wake(log, waking, turn):
         return turn
+    # Whether it may say nothing: only to what it overheard, not to a message to it or for a draft someone asked for
+    since = max((i for i, e in enumerate(log.events) if e["type"] == "rocky"), default=-1)
+    may_pass = (overhears(log) and draft_memory is None
+                and not any(e.get("woke") and e.get("to_bot") for e in [turn.woke, *log.events[since + 1:]]))
     now = clock()
     refresh_if_cold(log, now)
     log.bot_name = bot_name
@@ -789,10 +811,13 @@ async def take_turn(log, waking, bot_name="rocky", typing=None, draft_memory=Non
                      for b in response.content if b.type == "tool_use"]
             text = said(j.text_in(response), bot_name)
             # Written before it saw what the bar said — it'll say what happened next request. Left out of the log
-            # too, so it isn't shown a message that was never posted
+            # too, so it isn't shown a message that was never posted. The same for words alongside stay_quiet
             waits = any(c["name"] in WAIT_FOR for c in calls)
-            if waits:
+            if waits or any(c["name"] == "stay_quiet" for c in calls):
                 text = ""
+            if may_pass and not text and not calls and not turn.events:
+                # Quiet without saying so: logged as if it had, or it would be asked about the same messages next time
+                calls = [{"id": f"quiet_{waking['n']}", "name": "stay_quiet", "arguments": "{}"}]
             if not text and not calls:
                 break  # nothing said or done — an empty turn isn't one the model can be shown later
             e = log.add("rocky", after=seen, text=text, calls=calls, reasoning=kept_thinking(response.content))
@@ -803,6 +828,11 @@ async def take_turn(log, waking, bot_name="rocky", typing=None, draft_memory=Non
                     turn.events.append(log.add("result", after=turn.events[-1], id=c["id"], content=result, on=on,
                                                pictures=found))
                     turn.shown.append(("look", on, len(found)))
+                    continue
+                if c["name"] == "stay_quiet":
+                    turn.quiet = may_pass
+                    turn.events.append(log.add("result", after=turn.events[-1], id=c["id"], content="You said nothing."
+                                               if may_pass else "You've been asked to speak: answer in words."))
                     continue
                 if c["name"] == "recall" and log.space and log.archive:
                     # Only the follow-up request sees the excerpts, never the saved result or later turns.
@@ -839,6 +869,10 @@ async def take_turn(log, waking, bot_name="rocky", typing=None, draft_memory=Non
                         turn.shown.append(done)
             if text:
                 turn.text, turn.spoke = text, e
+                break
+            if turn.quiet:
+                if not turn.reactions:
+                    turn.woke["passed"] = True
                 break
             # After a reaction it sees it reacted, and can still speak — after a second, it's done
             only_reacted = any(c["name"] == "react" for c in calls) and all(c["name"] in ("react", "note") for c in calls)
@@ -1172,13 +1206,14 @@ def edited(m, to_bot=False):
             log.add("edit", on=n, text=text, **extra)
             changed(log)
 
-# Whether Rocky has had m to answer: it, or an edit to it, was to him, or he reacted to it. None if no log has it.
+# Whether Rocky has had m to answer: it, or an edit to it, was to him, he answered it though it wasn't, or he reacted
+# to it. None if no log has it.
 def had(m):
     found = None
     for log in logs_with(m.channel.id, m.id):
         if not isinstance(n := log.ids.get(str(m.id)), int):
             continue
-        found = bool(found) or any(e["type"] == "message" and e["n"] == n and (e["to_bot"] or e.get("woke")) or
+        found = bool(found) or any(e["type"] == "message" and e["n"] == n and (e["to_bot"] or e.get("woke") and not e.get("passed")) or
                                    e["type"] == "edit" and e["on"] == n and e.get("to_bot") or
                                    e["type"] == "rocky" and any(reacts_to(c, n) for c in e["calls"]) for e in log.events)
     return found

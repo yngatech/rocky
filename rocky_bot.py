@@ -36,12 +36,14 @@ TOKEN = os.environ["DISCORD_TOKEN_JEV"]
 if not os.environ.get("ANTHROPIC_API_KEY"):
     sys.exit("ANTHROPIC_API_KEY is missing: add the bot's Claude API key to .env (see README.md)")
 STATUS_CHANNEL = int(os.environ.get("STATUS_CHANNEL_ID") or 0)  # where each new status is also posted — unset for nowhere
+WAKE_CHANNELS = {int(i) for i in (os.environ.get("WAKE_CHANNEL_IDS") or "").replace(",", " ").split()}  # where anything a person says wakes it
 TIMEZONE = ZoneInfo(os.environ.get("TIMEZONE") or "UTC")  # the clock an LLM's transcript shows times on (IANA name)
 
 HISTORY_SCAN = 400              # recent messages read to catch up a channel's log after a restart
 FILL_SCAN = 3000                # the most messages read back to fill a channel's new Rocky log (rocky_harness.FILL)
 CATCH_UP_WINDOW = 30            # minutes — on startup, answer each channel's latest message to the bot from this long ago that it missed
 EDIT_WAKES = 5                  # minutes — an edit that makes a message this recent one to the bot wakes it (on_raw_message_edit)
+CHATTER_WAIT = 10               # seconds of quiet in one of WAKE_CHANNELS before what was said there, not to the bot, wakes it
 STATUS_EVERY = max(0, int(os.environ["STATUS_EVERY"])) if os.environ.get("STATUS_EVERY") else 1440  # minutes between new statuses — 0 for none
 STATUS_CHAT = 8                 # recent messages from the latest active channel, in view for every status — 0 for none
 STATUS_RECENT = 7               # its statuses from earlier days, in view so it doesn't say the same again
@@ -532,6 +534,11 @@ def should_respond(m):
             return True
     return False  # replying with the author ping off doesn't ask the bot to respond
 
+# Chatter that wakes it all the same: anything else a person says in one of WAKE_CHANNELS. It can stay quiet
+# (rocky_harness.OVERHEAR). Not Discord's own lines, like a pin or a new thread's
+def overhears(m):
+    return m.channel.id in WAKE_CHANNELS and not m.author.bot and not m.is_system() and not should_respond(m)
+
 # Users explicitly @mentioned in m's text (not the author of a pinged reply, whose name isn't written).
 def mentioned_users(m):
     written = set(m.raw_mentions)
@@ -912,15 +919,25 @@ async def catch_up():
         # and answering it would walk back one more old message on every reconnect
         last = max((m.created_at for m in mine + handled), default=since)
         # and not a !nocontext message answered in its thread
-        unanswered = [m for m in found if m.created_at > last and should_respond(m)
+        unanswered = [m for m in found if m.created_at > last and (should_respond(m) or overhears(m))
                       and not (no_context(m) and (t := rh.thread_log(m.id)) and any(e["type"] == "rocky" for e in t.events))]
         if unanswered:
-            log.info(f"[CATCH UP] #{ch} missed {len(unanswered)} message(s) to the bot, answering the latest")
-            missed.append(max(unanswered, key=lambda m: m.created_at))
+            log.info(f"[CATCH UP] #{ch} missed {len(unanswered)} message(s) that wake the bot, answering the latest")
+            missed.append(max(unanswered, key=lambda m: (should_respond(m), m.created_at)))  # one to it over chatter
     for m in sorted(missed, key=lambda m: m.created_at):
         if stopping.is_set():
             break
         await respond(m, caught_up=True)
+
+# The last thing a person said in each of WAKE_CHANNELS, by its id
+last_said: dict[int, int] = {}
+
+# Chatter wakes it once nobody has said more for CHATTER_WAIT, so a thought sent as several messages is one turn. If
+# someone did, theirs is the turn, with this in view. One deleted meanwhile has none
+async def respond_to_chatter(m):
+    await asyncio.sleep(CHATTER_WAIT)
+    if last_said.get(m.channel.id) == m.id and has_credit is not False and not stopping.is_set():
+        await respond(m)
 
 @bot.event
 async def on_message(m):
@@ -935,13 +952,21 @@ async def on_message(m):
     # thread). Observing immediately preserves ordering and delete tracking while a post-restart sync runs.
     if rh.has_log(m.channel.id) and not no_context(m):
         rh.observe(m)
-    if should_respond(m) and not stopping.is_set():
+    if m.channel.id in WAKE_CHANNELS and not m.author.bot and not no_context(m):
+        last_said[m.channel.id] = m.id
+    if stopping.is_set():
+        return
+    if should_respond(m):
         await respond(m)
+    elif overhears(m):
+        await respond_to_chatter(m)
 
 
 # A deleted message is marked in Rocky's log, and blanked there later (rocky_harness.tidy)
 @bot.event
 async def on_raw_message_delete(p):
+    if last_said.get(p.channel_id) == p.message_id:
+        del last_said[p.channel_id]
     rh.deleted(p.channel_id, p.message_id)
 
 @bot.event
@@ -1616,6 +1641,11 @@ async def rocky_turn(m, bot_name, where=None, chat=None):
     if turn.reactions:
         note(reaction=" ".join(e for _, e in turn.reactions))
         log.info(f"[REACT] {' '.join(e for _, e in turn.reactions)} (${trace.get()['cost']:.5f})")
+    if turn.quiet:
+        note(quiet=True)
+        log.info(f"[QUIET] (${trace.get()['cost']:.5f})")
+    if waking.get("passed"):  # now, or before a restart
+        taken.pop(m.id, None)  # so an edit that names it can still wake it
     if not turn.text:
         if has_credit is False and not turn.reactions:
             await answer_broke(m, where)
@@ -1657,8 +1687,10 @@ async def post_answer(m, where, content, allowed=None):
             log.warning(f"Posting in thread {where.id} failed, replying instead: {e}")
     return await m.reply(content, mention_author=False, allowed_mentions=allowed)
 
-# Out of credit, a gif says so. Logged as the reply, so the actions find it.
+# Out of credit, a gif says so — to someone talking to it, not under chatter. Logged as the reply, so the actions find it.
 async def answer_broke(m, where):
+    if not should_respond(m):
+        return
     gif = random.choice(NO_MONEY)
     log.info(f"[OUT] out of credit: {gif}")
     note(reply=gif, reply_id=(await post_answer(m, where, gif)).id)
@@ -1716,6 +1748,8 @@ async def handle(m):
     except Exception as e:
         log.error(f"Error: {e}", exc_info=True)
         note(error=repr(e))
+        if not should_respond(m):  # nobody's waiting for an answer
+            return
         try: await post_answer(m, where, "...")
         except Exception: pass
 
