@@ -19,6 +19,7 @@ import rocky_book
 import rocky_harness as rh
 
 LONG = ("Granite is hard and old and it holds up mountains. " * 50).strip()  # past Discord's 2000 characters
+STATUS = 'Humans call granite "just a rock."'  # ends on a quote of its own
 OUT_OF_CREDIT = api_error(402, "billing_error", "There's an issue with your billing.")
 TURN = (1000 * 2 + 8000 * .10 + 20 * 10) / 1e6  # what a request answer() makes costs: 1,000 in, 8,000 read, 20 out
 # A made-up book, for think_back, laid out as the novel's text is: a heading a chapter, a paragraph a line
@@ -51,7 +52,7 @@ class AnsweringTests(unittest.IsolatedAsyncioTestCase):
         patch_all(self, [(j, "LOG_DIR", Path(here.name) / "logs"), (j, "STATUS_PATH", Path(here.name) / "status.json"),
                          (j, "STATUS_CHANNEL", self.discord.channels["diary"].id), (j, "STATUS_EVERY", 180),
                          (j, "has_credit", True), (j, "ADMINS", {500}), (j.bot, "is_owner", AsyncMock(return_value=False)),
-                         (j, "tried_at", None), (j, "status", None), (j, "status_turn", 0),
+                         (j, "tried_at", None), (j, "status", None),
                          (j, "recent_statuses", []), (j, "gen_lock", asyncio.Lock())])
 
     async def message(self, text, *replies):
@@ -283,7 +284,7 @@ class AnsweringTests(unittest.IsolatedAsyncioTestCase):
         said.append(await self.message(f"tell me everything about granite. {LONG}", answer(LONG)))
         self.after_bar_sent = self.sent
         j.heard = True
-        with claude(answer("I feel granite is best rock.")):
+        with claude(answer(STATUS)):
             await j.update_status.coro()
         said.append(await self.message("and basalt?", OUT_OF_CREDIT))
         said.append(await self.message("hello?", OUT_OF_CREDIT))  # still out: no request
@@ -308,7 +309,7 @@ class AnsweringTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([m.reference and m.reference.message_id for m in parts], [long.id, None])
         self.assertEqual(" ".join(m.content for m in parts), LONG)
         self.assertTrue(all(len(m) == 1 and m[0].content in j.NO_MONEY for m in (gif, gif_again)))
-        self.assertEqual(status.content, "I feel granite is best rock.")
+        self.assertEqual(status.content, STATUS)
 
         # logs/ has a line for each, with what it cost, every request, and the ids of what was posted
         lines = self.traces()
@@ -513,10 +514,11 @@ class AnsweringTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("characters cut, all in context.txt", embed["description"])
         self.assertLessEqual(len(embed["description"]), 4096)
         self.assertIn(LONG, file)
-        # A status: what it was asked, and what it wrote
+        # A status: what it was asked, with none of the chat, and what it wrote
         embed, labels, file = context("status")
         self.assertEqual([label.split(" · ")[0] for label in labels], ["**system**", "**user**", "**assistant**"])
-        self.assertIn("I feel granite is best rock.", embed["description"])
+        self.assertIn(STATUS, embed["description"])
+        self.assertNotIn("my cat is called", embed["description"] + file)
 
         self.assertEqual(fields("plain reply", 1)["Model"], j.LLM_MODEL)
         self.assertEqual(answers["message that woke it"], answers["plain reply"])

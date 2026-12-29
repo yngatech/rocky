@@ -37,7 +37,7 @@ Optional files next to `rocky_bot.py`, all gitignored. Lists are one entry per l
 - `rocky_lines.txt`: real Rocky lines, shown to the LLM as examples. A line can start with a note in brackets on what had just happened (`(a friend uses slang he doesn't know) No understand word.`), which it's told isn't his words. They're quotes from copyrighted works, so they stay out of the repo. Without it Rocky goes by the voice rules alone.
 - `rocky_body.txt`: the book's narration of what Rocky looks like and is made of, a paragraph per passage with blank lines between, so he knows drawings of himself. Shown as narration, apart from his lines.
 - `rocky_book.txt`: the novel as text, a paragraph a line, for `think_back`. `uv run --with-requirements requirements.txt python rocky_book.py` cuts it into `rocky_book.json` (gitignored too), which is what the bot reads, and picks up new or rebuilt without a restart; without that file Rocky has no `think_back` and isn't told of it.
-- `dm_users.txt`: Discord user IDs whose DMs get answered, no mention needed. Other DMs are ignored. What's said in DMs never makes it into a status.
+- `dm_users.txt`: Discord user IDs whose DMs get answered, no mention needed. Other DMs are ignored.
 - `admins.txt`: Discord user IDs who can use `/nudge`, as well as the bot's owner in Discord's developer portal.
 
 In the Discord developer portal, enable **Message Content Intent**. The bot needs **Read Message History** (to rebuild history and catch up after a restart), **Add Reactions** (for Rocky's `react`) and **Create Public Threads** (for `!nocontext`).
@@ -103,12 +103,12 @@ After a restart, a channel's log catches up missed messages from its last `HISTO
 
 ## Status
 
-Every `STATUS_EVERY` (1440) minutes the bot makes a new custom status, written as the rest of a diary entry that starts "I feel", "I'm thinking about" or "I wonder", in turn, by Rocky in one Sonnet request.
+Every `STATUS_EVERY` (1440) minutes the bot makes a new custom status: a thought of Rocky's own that makes sense by itself ("Umbrella is tiny roof you carry. Humans build whole house, then carry second roof anyway."), in one Sonnet request.
 
-- Every status has the last `STATUS_CHAT` (8) messages from the most recently active channel in view, and the last `STATUS_RECENT` (7) statuses, so it writes about that day instead of saying the same thing again. If the request fails, it keeps the previous status.
+- It has the last `STATUS_RECENT` (30) statuses in view, so it doesn't say the same thing again, and nothing anyone said. If the request fails, it keeps the previous status.
 - A new one is only made once someone has said something since the last, so a quiet stretch costs nothing.
 - Each new status is posted in `STATUS_CHANNEL_ID`, if set, so the good ones aren't lost.
-- The latest is kept in `status.json` (gitignored), with the few before it, so a restart shows it again.
+- The latest is kept in `status.json` (gitignored), with the ones before it, so a restart shows it again.
 - Out of credit, it shows "out of credit". Just after starting it shows as idle with "waking up" until it has caught up (about 20 seconds).
 
 Set `STATUS_EVERY=0` in `.env` to leave the status alone.

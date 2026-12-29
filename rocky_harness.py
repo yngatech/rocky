@@ -358,6 +358,11 @@ def your_turn(draft_prompt=""):
                 "If asked to be brief, use just a few words.)\n" + draft_prompt)
     return {"role": "user", "content": [{"type": "text", "text": text}]}
 
+# Before a status in the log. With nothing to say why it was there, Rocky took his own for a mistake, and when someone
+# asked about it he said sorry for the nonsense.
+THOUGHT = {"role": "user", "content": [{"type": "text", "text": "(Time for your thought of the day, which is also your "
+           "status. It's not about the chat. If someone asks about it later, tell them what you meant.)"}]}
+
 def picture_block(url):  # a data: URL, as shrunk() makes them
     head, data = url.split(",", 1)
     return {"type": "image", "source": {"type": "base64", "media_type": head[5:].split(";")[0], "data": data}}
@@ -404,6 +409,8 @@ def render(log, bot_name, cache=True, until=None, draft_prompt="", recalls=None,
                 continue
             if i >= current and not e.get("elsewhere") and messages and messages[-1]["role"] == "assistant":
                 messages.append(your_turn())  # as its first request had it, in the ones after
+            if e.get("elsewhere"):
+                messages.append(THOUGHT)
             messages.append({"role": "assistant", "content": content})
         elif e["type"] == "result":
             result = {"type": "tool_result", "tool_use_id": e["id"], "content": e["content"]}
