@@ -518,7 +518,7 @@ class AnsweringTests(unittest.IsolatedAsyncioTestCase):
         embed, labels, file = context("status")
         self.assertEqual([label.split(" · ")[0] for label in labels], ["**system**", "**user**", "**assistant**"])
         self.assertIn(STATUS, embed["description"])
-        self.assertNotIn("my cat is called", file)
+        self.assertNotIn("my cat is called", embed["description"] + file)
 
         self.assertEqual(fields("plain reply", 1)["Model"], j.LLM_MODEL)
         self.assertEqual(answers["message that woke it"], answers["plain reply"])
