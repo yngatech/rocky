@@ -67,7 +67,7 @@ class RoutingAndFormattingTests(_BotCase):
                 msg = self.discord.say("bot-spam", name, text, **kw)
                 self.assertEqual(j.should_respond(msg), want)
 
-        # Own posts never set heard or enter recent_public
+        # Own posts never set heard
         j.heard = False
         with patch.object(j, "respond", AsyncMock()) as respond:
             await j.on_message(self.discord.post(self.channel, "I feel ok", self.discord.me))
@@ -198,7 +198,9 @@ class ChannelLogAndEventsTests(_BotCase):
             await j.on_message(self.discord.say("bot-spam", "pip", "why?", to=status_msg,
                                                 created_at=t0 + timedelta(seconds=20)))
         msgs = api.await_args.kwargs["messages"]
-        self.assertIn("I feel bad.", [j.text_of(x["content"]) for x in msgs if x["role"] == "assistant"])
+        # The status is there as Rocky's own, after a word on why he said it
+        i = next(i for i, x in enumerate(msgs) if j.text_of(x["content"]) == "I feel bad.")
+        self.assertEqual((msgs[i]["role"], msgs[i - 1]), ("assistant", rh.THOUGHT))
         prompt = "\n".join(j.text_of(x["content"]) for x in msgs)
         self.assertIn("sent while offline", prompt)
         self.assertLess(prompt.index("sent while offline"), prompt.index("live after restart"))
@@ -738,7 +740,6 @@ class NoContextThreadTests(_BotCase):
         req = api.await_args.kwargs
         self.assertNotIn("soup", json.dumps(req["messages"]))
         self.assertNotIn("remember", [t["name"] for t in req["tools"]])
-        self.assertNotIn("rock", j.recent_chat())
 
         # Catch-up ignores answered thread; follow-ups need no tag and survive restart; channel_of routes to parent
         with patch.object(j, "DM_USERS", set()), patch.object(j, "respond", AsyncMock()) as respond:

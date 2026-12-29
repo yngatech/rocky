@@ -7,7 +7,6 @@ import contextlib
 import itertools
 import json
 import os
-from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -130,8 +129,7 @@ class Discord:
         self.by_id = {c.id: c for c in self.channels.values()}
         patch_all(case, [(j.bot._connection, "user", self.me), (j.bot._connection, "_guilds", {400: self.guild}),
                          (j.bot, "get_channel", self.by_id.get), (j.bot, "get_partial_messageable", self.by_id.get),
-                         (j, "synced_channels", {}), (j, "recent_public", defaultdict(list)),
-                         (j, "reactor_names", {}), (j, "taken", {}), (j, "heard", False)])
+                         (j, "synced_channels", {}), (j, "reactor_names", {}), (j, "taken", {}), (j, "heard", False)])
 
     def _wire_channel(self, c):
         async def send(content, **kwargs):

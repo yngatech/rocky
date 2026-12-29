@@ -45,8 +45,7 @@ CATCH_UP_WINDOW = 30            # minutes — on startup, answer each channel's 
 EDIT_WAKES = 5                  # minutes — an edit that makes a message this recent one to the bot wakes it (on_raw_message_edit)
 CHATTER_WAIT = 10               # seconds of quiet in one of WAKE_CHANNELS before what was said there, not to the bot, wakes it
 STATUS_EVERY = max(0, int(os.environ["STATUS_EVERY"])) if os.environ.get("STATUS_EVERY") else 1440  # minutes between new statuses — 0 for none
-STATUS_CHAT = 8                 # recent messages from the latest active channel, in view for every status — 0 for none
-STATUS_RECENT = 7               # its statuses from earlier days, in view so it doesn't say the same again
+STATUS_RECENT = 30              # its statuses from earlier days, in view so it doesn't say the same again
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("rocky")
@@ -87,14 +86,6 @@ def write_json(path, data, **kwargs):
     except OSError as e:
         log.warning(f"Writing {path.name} failed: {e}")
 
-# Recent public messages per channel, for statuses only (Rocky's channel logs live in rocky_harness)
-recent_public: dict[int, list[dict]] = defaultdict(list)
-
-def remember_public(ch_id, m):
-    if STATUS_CHAT and m.author.id != bot.user.id and (text := message_text(m)):
-        recent_public[ch_id] = [*recent_public[ch_id], {"id": m.id, "name": m.author.display_name,
-                                                        "content": text, "at": m.created_at}][-STATUS_CHAT:]
-
 # An emoji as the bot sees it: unicode as itself, the server's own by :name:
 def emoji_text(e):
     if isinstance(e, str):
@@ -106,11 +97,6 @@ def emoji_text(e):
 # The server's own emoji, by the :name: Rocky reacts with
 def emoji_vocabulary(guild):
     return {f":{e.name}:": e for e in guild.emojis if e.is_usable()} if guild else {}
-
-
-# A message as one line of a transcript
-def unrender(text):
-    return text.replace("\n", "\\n")
 
 
 # The Messages API, through the SDK, which retries what's worth retrying (429s, 5xx, timeouts) twice itself
@@ -158,23 +144,12 @@ def out_of_credit(e):
             and re.search(r"credit balance|reached your specified (workspace )?API usage limits", e.api_message or "", re.I))
 
 
-# How statuses start, taken in turn: each is the rest of a diary entry
-STATUS_STARTS = ["I feel", "I'm thinking about", "I wonder"]
-
-# The last STATUS_CHAT messages people sent in the public channel that heard from someone most recently, one per line
-def recent_chat():
-    active = [h for ch, h in recent_public.items() if h and not rh.memoryless(ch)]
-    if not STATUS_CHAT or not active:
-        return ""
-    h = max(active, key=lambda h: h[-1]["at"])[-STATUS_CHAT:]
-    return "\n".join(f"{e['name']}: {unrender(e['content'])}" for e in h)
-
 # Sonnet is Rocky, the Eridian engineer from Project Hail Mary who the bot is named after. It answers as Rocky itself:
 # the channel as its conversation, with tools to react and remember (rocky_harness). Statuses it writes from a prompt
 # of its own (llm_status).
 LLM_MODEL = "claude-sonnet-5-5"
 LLM_WINDOW = 1_000_000          # its context window, in tokens, for Context's usage
-LLM_MAX_TOKENS = 60             # only to stop a runaway status
+LLM_MAX_TOKENS = 200            # only to stop a runaway status
 # Statuses use no tools, so between_tools leaves the short output budget for the status itself.
 STATUS_THINKING = {"type": "between_tools"}
 # Real lines of Rocky's from the book and film, one per line ("#" comments), shown to the LLM as examples. Gitignored:
@@ -223,12 +198,14 @@ How {bot} talks:
 - To get someone's attention, use @ followed by their full name as shown in the chat, ending with punctuation or a line break. Bare names just talk about them; don't mention everyone you talk about.
 - Never emoji, never says he's a bot or AI. Don't copy the lines below word for word or repeat your earlier replies."""
 
-LLM_STATUS = """Write {bot}'s new Discord custom status, as the rest of a diary entry that starts "{start}". It's one thought about today, from the chat or his own day. In {bot}'s voice; a reader with no context should get a feeling, thought or question from it. One short sentence, at most 12 words after the opener. ", question?" goes only on a sentence that asks something. Output the whole status, starting with "{start}"."""
-# The same line came out word for word on different days
-LLM_STATUS_RECENT = """What {bot} posted as his status on earlier days, oldest first:\n{statuses}\n\nThe new one says something new, without copying their wording or shape.\n\n"""
+LLM_STATUS = """Write {bot}'s thought of the day: the one message he posts in the server today without anyone asking, also shown as his Discord status. It's a thought a friend would want to answer. The kind changes from day to day: a theory of why something is the way it is, an opinion he'd defend, something he'd build, a small puzzle he has worked out, something human he's jealous of, how his senses or his people make an ordinary thing look different, or a thing humans do that makes no sense to an engineer. Here he may bring up his old life himself, but only what's written above: he never makes up a habit of his people, a thing on Erid or a moment with Grace to go with his point. Without one that fits, the thought is his own, as someone who hears shapes, has five hands and builds things.
 
-# shuffle: the example lines in a fresh order — Claude ignores temperature, so the same chat got the same status word
-# for word
+The interesting part is why, or what follows from it, so it isn't a review: not that something is good, bad, best, smart, "amaze" or bad design. Specific and concrete, and clear to someone who has read nothing else today. A claim people can argue with beats a question. One or two short sentences, at most 120 characters in all. Say the thought itself, without an opener like "I wonder" or "I'm thinking about", and without ", statement." Output only the message."""
+# The same line came out word for word on different days
+LLM_STATUS_RECENT = """What {bot} posted on earlier days, oldest first:\n{statuses}\n\nToday's is about something else and is another kind of thought than the last few. It starts with a different word from any of them, and makes its point another way.\n\n"""
+
+# shuffle: the example lines in a fresh order — Claude ignores temperature, so the same request got the same status
+# word for word
 def rocky_prompt(bot_name, shuffle=False):
     prompt = ROCKY.format(bot=bot_name)
     if ROCKY_BODY:
@@ -244,7 +221,8 @@ def rocky_prompt(bot_name, shuffle=False):
 # goes on to write more
 def clean_llm(text, bot_name):
     text = re.sub(rf"^{re.escape(bot_name)}:\s*", "", (text or "").strip(), flags=re.I)
-    return text.split(f"\n{bot_name}:")[0].split("\n\n")[0].strip().strip('"').strip()
+    text = text.split(f"\n{bot_name}:")[0].split("\n\n")[0].strip()
+    return re.sub(r'^"([^"]*)"$', r"\1", text).strip()  # only quotes around all of it, not one it ends on
 
 def text_of(content):  # a message's content: a string, a list of blocks, or nothing (a tool call's turn)
     return content if isinstance(content, str) else "".join(b.get("text", "") for b in content or [])
@@ -292,23 +270,18 @@ async def llm_message(max_tokens=LLM_MAX_TOKENS, **request):
         return None
     return response
 
-# A new status, starting with opener, about chat — or None if the request failed
-async def llm_status(bot_name, opener, chat=""):
+# A new status — or None if the request failed
+async def llm_status(bot_name):
     ask = ((LLM_STATUS_RECENT.format(bot=bot_name, statuses="\n".join(recent_statuses)) if recent_statuses else "")
-           + (f"Recent chat in the server:\n{chat}\n\n" if chat else "")
-           + LLM_STATUS.format(bot=bot_name, start=opener))
-    note(llm="rocky", llm_model=LLM_MODEL, llm_chat_chars=len(chat))
+           + LLM_STATUS.format(bot=bot_name))
+    note(llm="rocky", llm_model=LLM_MODEL)
     system, sent = rocky_prompt(bot_name, shuffle=True), [{"role": "user", "content": ask}]
     response = await llm_message(system=system, messages=sent, thinking=STATUS_THINKING)
     text = text_in(response) if response else ""
     said = [{"role": "assistant", "content": [{"type": "text", "text": text}]}]
     note(context=request_record(request_items(system, sent + said), 2))
     mood = " ".join(clean_llm(text, bot_name).split())  # one line
-    if not mood:
-        return None
-    if not mood.lower().startswith(opener.lower()):
-        mood = f"{opener} {mood[0].lower()}{mood[1:]}"
-    return mood[:128]  # Discord's custom status limit
+    return mood[:128] or None  # Discord's custom status limit
 
 # DMs: only from the Discord user IDs in dm_users.txt (gitignored, one per line, "#" comments) — every reply costs
 # credit, and nobody else sees what's said in private. Restart the bot to pick up changes.
@@ -691,44 +664,39 @@ async def on_ready():
     if not build_episodes.is_running():
         build_episodes.start()
 
-# A new custom status for the bot, shown in every server and on its profile. The starts take turns, and every status has
-# recent chat in view, so it can say what people said, anywhere the bot is: without it, it wrote the same few things again
-# and again.
-# The latest is kept in STATUS_PATH, so a restart shows it again instead of paying for a new one, and the next
-# comes when it's due — with the next start, not "I feel" every time. The few before it are kept there too, for it to
-# see what it already said.
+# A new custom status for the bot, shown in every server and on its profile: a thought of Rocky's own. It has no chat in
+# view: written from a few recent messages, it made no sense to anyone who hadn't just read them.
+# The latest is kept in STATUS_PATH, so a restart shows it again instead of paying for a new one, and the next comes
+# when it's due. The ones before it are kept there too, for it to see what it already said.
 # One is only made once someone has said something in a server since the last (or since the bot started), so a quiet
 # night doesn't cost anything or fill STATUS_CHANNEL with statuses talking to nobody — once one is due, the next
 # message brings it.
 STATUS_PATH = Path(__file__).parent / "status.json"
-status_turn = 0      # which start the next status gets
-status_at = None     # when the kept one was made
 recent_statuses = [] # the last STATUS_RECENT, oldest first, the kept one last
 tried_at = None      # when the latest was made or tried for — the next is due STATUS_EVERY minutes after
 heard = False        # whether someone has spoken since then
 
 def load_status():
-    global status, status_turn, status_at, tried_at, recent_statuses
+    global status, tried_at, recent_statuses
     if not (saved := read_json(STATUS_PATH)):
         return
     try:
         status = discord.CustomActivity(name=saved["status"])
         recent_statuses = saved.get("recent", [saved["status"]])
-        status_turn, status_at = saved["turn"] + 1, datetime.fromisoformat(saved["at"])
-        tried_at = status_at
+        tried_at = datetime.fromisoformat(saved["at"])
         log.info(f"[STATUS] kept from {saved['at']}: {saved['status']}")
     except Exception as e:
         log.warning(f"Loading {STATUS_PATH.name} failed: {e}")
 
-def save_status(mood, turn, at):
-    write_json(STATUS_PATH, {"status": mood, "turn": turn, "at": at, "recent": recent_statuses})
+def save_status(mood, at):
+    write_json(STATUS_PATH, {"status": mood, "at": at, "recent": recent_statuses})
 
 if STATUS_EVERY:
     load_status()
 
 @tasks.loop(minutes=1)
 async def update_status():
-    global status, status_turn, heard, tried_at, recent_statuses
+    global status, heard, tried_at, recent_statuses
     if not STATUS_EVERY or has_credit is False:  # off, or showing "out of credit" — every request would fail anyway
         return
     now = datetime.now(timezone.utc)
@@ -743,14 +711,13 @@ async def update_status():
     start = time.monotonic()
     try:
         async with gen_lock:  # after any reply in progress, not alongside it
-            n, status_turn = status_turn, status_turn + 1
-            mood = await llm_status(bot_name, STATUS_STARTS[n % len(STATUS_STARTS)], recent_chat())
+            mood = await llm_status(bot_name)
         if not mood:  # the API didn't answer — keep the old status
             heard = True
             return
         status = discord.CustomActivity(name=mood)
         recent_statuses = (recent_statuses + [mood])[-STATUS_RECENT:]
-        save_status(mood, n, t["at"])
+        save_status(mood, t["at"])
         await show_credit()
         t["status"] = mood
         await post_status(mood)
@@ -878,10 +845,9 @@ async def run_review(chat, uid, now):
         write_trace(t)
 
 
-# A status is gone when the next comes, so each is also posted in STATUS_CHANNEL, to keep and react to. The bot's own
-# messages never enter the history, so a posted status isn't in the next one's recent chat. Its id is logged, so
-# Context, Stats and Diagnostics can find it. Rocky's log of the channel has it too, so asked about it there, it knows
-# it said it.
+# A status is gone when the next comes, so each is also posted in STATUS_CHANNEL, to keep and react to. Its id is
+# logged, so Context, Stats and Diagnostics can find it. Rocky's log of the channel has it too, so asked about it there,
+# it knows it said it.
 async def post_status(mood):
     if not STATUS_CHANNEL:
         return
@@ -944,10 +910,9 @@ async def on_message(m):
     global heard
     if m.guild is None and m.author.id not in DM_USERS:
         return  # a DM from anyone else, or the bot's own — not even kept as history
-    if m.guild and not rh.no_memories(m.channel) and not no_context(m):
-        if not m.author.bot:  # not the bot's own posts, or each status would earn the next
-            heard = True
-        remember_public(m.channel.id, m)
+    # Not the bot's own posts, or each status would earn the next
+    if m.guild and not m.author.bot and not rh.no_memories(m.channel) and not no_context(m):
+        heard = True
     # Rocky's log of the channel, once it has one, takes everything said in it (except !nocontext, which opens its own
     # thread). Observing immediately preserves ordering and delete tracking while a post-restart sync runs.
     if rh.has_log(m.channel.id) and not no_context(m):
@@ -988,11 +953,6 @@ async def on_raw_message_edit(p):
     after = p.message
     wakes = edit_wakes(p.cached_message, after)
     rh.edited(after, to_bot=wakes)
-    if recent := recent_public.get(after.channel.id):
-        if no_context(after):
-            recent_public[after.channel.id] = [e for e in recent if e["id"] != after.id]
-        elif (e := next((e for e in recent if e["id"] == after.id), None)) and (content := message_text(after)):
-            e["content"] = content
     if wakes and not stopping.is_set():
         await respond(after)
 
